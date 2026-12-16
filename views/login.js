@@ -4,6 +4,7 @@ import { utils } from '../utils.js';
 import { supabase } from '../utils/supabase.js';
 import { forceRefreshUser } from '../auth.js';
 import { navigate } from '../router.js';
+import { requestTurnstileToken } from '../utils/turnstile.js';
 
 let otpEmail = '';
 let otpSent = false;
@@ -85,11 +86,13 @@ function renderLoginForm(dom) {
       return;
     }
     
-    utils.showLoading(dom, true);
     try {
+      const captchaToken = await requestTurnstileToken('auth_otp');
+      if (!captchaToken) return;
+      utils.showLoading(dom, true);
       const { error } = await supabase.auth.signInWithOtp({
         email: email,
-        options: { shouldCreateUser: false }
+        options: { shouldCreateUser: false, captchaToken }
       });
       
       if (error) throw error;
@@ -107,11 +110,17 @@ function renderLoginForm(dom) {
   
   document.getElementById('login-form').onsubmit = async (e) => {
     e.preventDefault();
-    utils.showLoading(dom, true);
     const email = document.getElementById('login-email').value;
     const password = document.getElementById('login-password').value;
     try {
-      const { error } = await supabase.auth.signInWithPassword({ email, password });
+      const captchaToken = await requestTurnstileToken('auth_login');
+      if (!captchaToken) return;
+      utils.showLoading(dom, true);
+      const { error } = await supabase.auth.signInWithPassword({
+        email,
+        password,
+        options: { captchaToken },
+      });
       if (error) throw error;
       await forceRefreshUser();
       utils.showToast(dom, 'Login successful!');
@@ -160,11 +169,13 @@ function renderOTPVerificationForm(dom) {
   };
   
   document.getElementById('resend-otp').onclick = async () => {
-    utils.showLoading(dom, true);
     try {
+      const captchaToken = await requestTurnstileToken('auth_otp');
+      if (!captchaToken) return;
+      utils.showLoading(dom, true);
       const { error } = await supabase.auth.signInWithOtp({
         email: otpEmail,
-        options: { shouldCreateUser: false }
+        options: { shouldCreateUser: false, captchaToken }
       });
       if (error) throw error;
       utils.showToast(dom, 'New code sent!');

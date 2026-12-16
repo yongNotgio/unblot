@@ -2,6 +2,7 @@
 import { utils } from '../utils.js';
 import { supabase } from '../utils/supabase.js';
 import { navigate } from '../router.js';
+import { requestTurnstileToken } from '../utils/turnstile.js';
 
 let resetEmail = '';
 let otpSent = false;
@@ -61,15 +62,18 @@ function renderEmailForm(dom) {
   
   document.getElementById('reset-form').onsubmit = async (e) => {
     e.preventDefault();
-    utils.showLoading(dom, true);
     resetEmail = document.getElementById('reset-email').value;
     
     try {
+      const captchaToken = await requestTurnstileToken('auth_password_reset');
+      if (!captchaToken) return;
+      utils.showLoading(dom, true);
       // Send OTP for password recovery
       const { error } = await supabase.auth.signInWithOtp({
         email: resetEmail,
         options: {
-          shouldCreateUser: false // Don't create new user, only send to existing
+          shouldCreateUser: false, // Don't create new user, only send to existing
+          captchaToken,
         }
       });
       
@@ -120,11 +124,13 @@ function renderOTPVerificationForm(dom) {
   };
   
   document.getElementById('resend-otp').onclick = async () => {
-    utils.showLoading(dom, true);
     try {
+      const captchaToken = await requestTurnstileToken('auth_password_reset');
+      if (!captchaToken) return;
+      utils.showLoading(dom, true);
       const { error } = await supabase.auth.signInWithOtp({
         email: resetEmail,
-        options: { shouldCreateUser: false }
+        options: { shouldCreateUser: false, captchaToken }
       });
       if (error) throw error;
       utils.showToast(dom, 'New code sent!');
