@@ -151,16 +151,24 @@ if (dom.headerSearchForm && dom.headerSearchInput) {
     }
   });
 }
-
 // Mobile searchbar expand/collapse (new mobile topbar)
 if (dom.mobileSearchToggle && dom.mobileSearchBar && dom.mobileSearchForm && dom.mobileSearchInput && dom.mobileSearchClose) {
   dom.mobileSearchToggle.addEventListener('click', function() {
+    if (dom.mobileSearchBar.style.display === 'block') {
+      dom.mobileSearchBar.style.display = 'none';
+      dom.mobileSearchInput.value = '';
+      dom.mobileSearchToggle.setAttribute('aria-expanded', 'false');
+      return;
+    }
     dom.mobileSearchBar.style.display = 'block';
+    dom.mobileSearchToggle.setAttribute('aria-expanded', 'true');
     dom.mobileSearchInput.focus();
   });
   dom.mobileSearchClose.addEventListener('click', function() {
     dom.mobileSearchBar.style.display = 'none';
     dom.mobileSearchInput.value = '';
+    dom.mobileSearchToggle.setAttribute('aria-expanded', 'false');
+    dom.mobileSearchToggle.focus();
   });
   dom.mobileSearchForm.addEventListener('submit', function(e) {
     e.preventDefault();
@@ -169,32 +177,7 @@ if (dom.mobileSearchToggle && dom.mobileSearchBar && dom.mobileSearchForm && dom
       navigate(`/discover?q=${encodeURIComponent(query)}`);
       dom.mobileSearchBar.style.display = 'none';
       dom.mobileSearchInput.value = '';
-    }
-  });
-}
-
-// Legacy mobile searchbar expand/collapse
-if (dom.headerSearchIcon && dom.headerSearchFormMobile && dom.headerSearchInputMobile) {
-  dom.headerSearchIcon.addEventListener('click', function() {
-    // Show mobile searchbar, focus input
-    dom.headerSearchFormMobile.style.display = 'flex';
-    dom.headerSearchInputMobile.focus();
-    dom.headerSearchIcon.style.display = 'none';
-  });
-  // Hide mobile searchbar on blur (optional, or add a close button if needed)
-  dom.headerSearchInputMobile.addEventListener('blur', function() {
-    setTimeout(() => {
-      dom.headerSearchFormMobile.style.display = 'none';
-      dom.headerSearchIcon.style.display = 'flex';
-    }, 200);
-  });
-  dom.headerSearchFormMobile.addEventListener('submit', function(e) {
-    e.preventDefault();
-    const query = dom.headerSearchInputMobile.value.trim();
-    if (query) {
-      navigate(`/discover?q=${encodeURIComponent(query)}`);
-      dom.headerSearchFormMobile.style.display = 'none';
-      dom.headerSearchIcon.style.display = 'flex';
+      dom.mobileSearchToggle.setAttribute('aria-expanded', 'false');
     }
   });
 }

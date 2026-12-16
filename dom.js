@@ -38,11 +38,7 @@ export const dom = {
   mobileSearchInput: document.getElementById('mobile-search-input'),
   mobileSearchClose: document.getElementById('mobile-search-close'),
 
-
   currentUserId: document.getElementById('current-user-id'),
-  headerSearchIcon: document.getElementById('header-search-icon'),
-  headerSearchFormMobile: document.getElementById('header-search-form-mobile'),
-  headerSearchInputMobile: document.getElementById('header-search-input-mobile'),
 
   // Notifications
   mobileNotifBtn: document.getElementById('mobile-notif-btn'),
