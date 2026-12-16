@@ -1,6 +1,7 @@
 import { utils } from '../utils.js';
 import { supabase } from '../utils/supabase.js';
 import { navigate } from '../router.js';
+import { requestTurnstileToken } from '../utils/turnstile.js';
 
 export function renderRegister(dom) {
   dom.app.innerHTML = `
@@ -58,11 +59,17 @@ export function renderRegister(dom) {
   
   document.getElementById('register-form').onsubmit = async (e) => {
     e.preventDefault();
-    utils.showLoading(dom, true);
     const email = document.getElementById('register-email').value;
     const password = document.getElementById('register-password').value;
     try {
-      const { error } = await supabase.auth.signUp({ email, password });
+      const captchaToken = await requestTurnstileToken('auth_signup');
+      if (!captchaToken) return;
+      utils.showLoading(dom, true);
+      const { error } = await supabase.auth.signUp({
+        email,
+        password,
+        options: { captchaToken },
+      });
       if (error) throw error;
       utils.showToast(dom, 'Registration successful! Please check your email to confirm.');
       setTimeout(() => navigate('/login'), 2000);
