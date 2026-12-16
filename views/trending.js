@@ -281,9 +281,14 @@ function attachInteractions(poems, dom) {
             const text = input.value.trim();
             if (!text) return;
             if (!currentUser || !currentUser.id) { utils.showModal(dom, 'Login to comment on poems!'); return; }
-            await addComment({ poem_id: poem.id, user_id: currentUser.id, comment_text: text });
-            input.value = '';
-            await renderComments();
+            try {
+              const addedComment = await addComment({ poem_id: poem.id, user_id: currentUser.id, comment_text: text });
+              if (!addedComment) return;
+              input.value = '';
+              await renderComments();
+            } catch (err) {
+              utils.showModal(dom, 'Failed to add comment: ' + (err.message || err));
+            }
           };
         }
       });

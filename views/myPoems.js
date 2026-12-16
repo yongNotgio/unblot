@@ -435,11 +435,12 @@ export async function renderMyPoems(dom, page = 1) {
                     utils.showModal(dom, 'Login to comment on poems!');
                     return;
                   }
-                  await addComment({ poem_id: poem.id, user_id: currentUser.id, comment_text: text });
+                  const addedComment = await addComment({ poem_id: poem.id, user_id: currentUser.id, comment_text: text });
+                  if (!addedComment) return;
                   input.value = '';
                   await renderComments();
                 } catch (err) {
-                  utils.showModal(dom, 'Login to comment on poems!');
+                  utils.showModal(dom, 'Failed to add comment: ' + (err.message || err));
                 }
               };
             }

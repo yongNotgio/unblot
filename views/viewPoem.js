@@ -323,7 +323,8 @@ export async function renderViewPoem(dom, poemId) {
         const text = commentInput.value.trim();
         if (!text) return;
         try {
-          await addComment({ poem_id: poemId, user_id: currentUser.id, comment_text: text, poem_author_id: poem.user_id });
+          const addedComment = await addComment({ poem_id: poemId, user_id: currentUser.id, comment_text: text, poem_author_id: poem.user_id });
+          if (!addedComment) return;
           renderViewPoem(dom, poemId); // Refresh
         } catch (err) {
           utils.showModal(dom, 'Failed to add comment: ' + (err.message || err));

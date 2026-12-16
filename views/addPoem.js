@@ -3,6 +3,7 @@ import { currentUser } from '../auth.js';
 import { utils } from '../utils.js';
 import { navigate } from '../router.js';
 import { supabase } from '../utils/supabase.js';
+import { requestTurnstileToken } from '../utils/turnstile.js';
 
 export function renderAddPoem(dom, promptTitle = null) {
   if (!currentUser) {
@@ -168,10 +169,12 @@ export function renderAddPoem(dom, promptTitle = null) {
 
   document.getElementById('add-poem-form').onsubmit = async (e) => {
     e.preventDefault();
-    utils.showLoading(dom, true);
     const title = document.getElementById('poem-title').value.trim();
     const content = document.getElementById('poem-content').value.trim();
     const tags = utils.parseTags(document.getElementById('poem-tags').value);
+    const submitButton = e.submitter || document.querySelector('#add-poem-form button[type="submit"]');
+    utils.showLoading(dom, true);
+    if (submitButton) submitButton.disabled = true;
     try {
       let imageUrl = null;
       let originalImageUrl = null;
@@ -216,13 +219,16 @@ export function renderAddPoem(dom, promptTitle = null) {
         promptDate = new Date().toLocaleString('en-CA', { timeZone: 'Asia/Manila', year: 'numeric', month: '2-digit', day: '2-digit' }).split(',')[0];
         promptTitleVal = decodedTitle;
       }
-      await addPoem({ title, content, tags, user_id: currentUser.id, image: imageUrl, original_image: originalImageUrl, aspect_ratio: selectedFile ? chosenAspectRatio : null, prompt_date: promptDate, prompt_title: promptTitleVal });
+      const turnstileToken = await requestTurnstileToken('poem_submit');
+      if (!turnstileToken) return;
+      await addPoem({ title, content, tags, image: imageUrl, original_image: originalImageUrl, aspect_ratio: selectedFile ? chosenAspectRatio : null, prompt_date: promptDate, prompt_title: promptTitleVal, turnstileToken });
       utils.showToast(dom, 'Poem added!');
       setTimeout(() => navigate('/my-poems'), 1000);
     } catch (err) {
       utils.showModal(dom, 'Failed to add poem: ' + (err.message || err));
     } finally {
       utils.showLoading(dom, false);
+      if (submitButton) submitButton.disabled = false;
     }
   };
 } 
