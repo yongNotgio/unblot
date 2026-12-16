@@ -1,6 +1,7 @@
 // poems.js
 // Poem CRUD and real-time logic for Poetry Share app
 import { supabase } from './utils/supabase.js';
+import { submitTurnstileWrite } from './utils/turnstile.js';
 
 /**
  * Fetch all poems for a given user (or all, if no userId)
@@ -240,16 +241,27 @@ export async function fetchPoemById(id) {
 /**
  * Add a new poem
  */
-export async function addPoem({ title, content, tags, user_id, image = null, original_image = null, aspect_ratio = null, prompt_date = null, prompt_title = null }) {
-  const row = { title, content, tags, user_id };
-  if (image) row.image = image;
-  if (original_image) row.original_image = original_image;
-  if (aspect_ratio) row.aspect_ratio = aspect_ratio;
-  if (prompt_date) row.prompt_date = prompt_date;
-  if (prompt_title) row.prompt_title = prompt_title;
-  const { data, error } = await supabase.from('poems').insert([row]).select().single();
-  if (error) throw error;
-  return data;
+export async function addPoem({
+  title,
+  content,
+  tags,
+  image = null,
+  original_image = null,
+  aspect_ratio = null,
+  prompt_date = null,
+  prompt_title = null,
+  turnstileToken,
+}) {
+  return submitTurnstileWrite('poem_submit', turnstileToken, {
+    title,
+    content,
+    tags,
+    image,
+    original_image,
+    aspect_ratio,
+    prompt_date,
+    prompt_title,
+  });
 }
 
 /**

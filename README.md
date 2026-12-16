@@ -48,6 +48,8 @@ cd unblot
      - `SUPABASE_URL`
      - `SUPABASE_ANON_KEY`
      - `ADMIN_USER_IDS` (comma-separated UUIDs)
+     - `TURNSTILE_SECRET` (sensitive server-side secret; do not expose it to browser code)
+     - `TURNSTILE_HOSTNAMES` (comma-separated verified hostnames, e.g. `unblot.app,www.unblot.app`)
    - Vercel runs `node scripts/generate-runtime-env.mjs` during build to generate runtime `env.js` and `env.loader.js`.
    - Keep `.env`, `env.js`, and `env.loader.js` out of git.
 

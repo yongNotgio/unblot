@@ -3,6 +3,7 @@
 import { supabase } from './utils/supabase.js';
 import { utils } from './utils.js';
 import { createNotification } from './notifications.js';
+import { requestTurnstileToken, submitTurnstileWrite } from './utils/turnstile.js';
 
 // Color palette for avatars
 export const AVATAR_COLORS = ['#8b5cf6','#ec4899','#f59e0b','#22c55e','#3b82f6','#ef4444','#14b8a6','#f97316'];
@@ -61,8 +62,9 @@ export async function fetchComments(poem_id) {
  * Add a new comment to a poem — also creates a notification for the poem author
  */
 export async function addComment({ poem_id, user_id, comment_text, poem_author_id = null }) {
-  const { data, error } = await supabase.from('comments').insert([{ poem_id, user_id, comment_text }]).select().single();
-  if (error) throw error;
+  const token = await requestTurnstileToken('comment_submit');
+  if (!token) return null;
+  const data = await submitTurnstileWrite('comment_submit', token, { poem_id, comment_text });
 
   // Fire-and-forget notification for comment
   createNotification({
