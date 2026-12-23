@@ -69,8 +69,8 @@ async function getHeroMetadata() {
   }
 
   const [likesRes, viewsRes, dbPrompt] = await Promise.all([
-    supabase.from('likes').select('*', { count: 'exact', head: true }).catch(() => ({ count: 0 })),
-    supabase.from('poems').select('views_count').catch(() => ({ data: [] })),
+    Promise.resolve(supabase.from('likes').select('*', { count: 'exact', head: true })).catch(() => ({ count: 0 })),
+    Promise.resolve(supabase.from('poems').select('views_count')).catch(() => ({ data: [] })),
     getDailyPromptFromDB(),
   ]);
 
