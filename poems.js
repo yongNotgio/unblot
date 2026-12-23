@@ -1,6 +1,105 @@
 // poems.js
 // Poem CRUD and real-time logic for Poetry Share app
 import { supabase } from './utils/supabase.js';
+
+// Card projection: omits unused large columns like original_image
+const POEM_CARD_COLS = 'id,title,content,tags,user_id,views_count,image,aspect_ratio,prompt_date,prompt_title,created_at';
+
+// Short in-memory cache for trending results (60s TTL) to avoid repeat scans
+let _trendingCache = null;
+const TRENDING_CACHE_TTL_MS = 60 * 1000;
+
+/**
+ * Batch-fetch card metadata (like counts, comment counts, user likes, user saves)
+ * for an array of poem IDs in 2-3 total queries instead of 4 * N per-poem queries.
+ */
+export async function fetchPoemCardMetadata(poemIds, userId = null, {
+  includeCounts = true,
+  includeLikes = true,
+  includeSaves = true,
+} = {}) {
+  const uniqueIds = [...new Set((poemIds || []).filter(Boolean))];
+  const likeCounts = {};
+  const commentCounts = {};
+  const likedIds = new Set();
+  const savedIds = new Set();
+
+  if (!uniqueIds.length) {
+    return { likeCounts, commentCounts, likedIds, savedIds };
+  }
+
+  const tasks = [];
+
+  if (includeCounts) {
+    // 1 query for BOTH like counts AND (if <1000 rows) user's liked status!
+    tasks.push(
+      supabase
+        .from('likes')
+        .select(userId && includeLikes ? 'poem_id,user_id' : 'poem_id')
+        .in('poem_id', uniqueIds)
+        .then(async ({ data, error }) => {
+          if (error || !data) return;
+          for (const row of data) {
+            likeCounts[row.poem_id] = (likeCounts[row.poem_id] || 0) + 1;
+            if (userId && includeLikes && row.user_id === userId) {
+              likedIds.add(row.poem_id);
+            }
+          }
+          // Safety fallback: if a batch hit PostgREST's 1,000-row cap, verify user's likes directly
+          if (userId && includeLikes && data.length >= 1000) {
+            const { data: uLikes } = await supabase
+              .from('likes')
+              .select('poem_id')
+              .eq('user_id', userId)
+              .in('poem_id', uniqueIds);
+            (uLikes || []).forEach(r => likedIds.add(r.poem_id));
+          }
+        })
+    );
+
+    // 1 query for comment counts only (no comment_text downloaded!)
+    tasks.push(
+      supabase
+        .from('comments')
+        .select('poem_id')
+        .in('poem_id', uniqueIds)
+        .then(({ data, error }) => {
+          if (error || !data) return;
+          for (const row of data) {
+            commentCounts[row.poem_id] = (commentCounts[row.poem_id] || 0) + 1;
+          }
+        })
+    );
+  } else if (userId && includeLikes) {
+    // Only need which poems the user liked (e.g. Trending already has counts)
+    tasks.push(
+      supabase
+        .from('likes')
+        .select('poem_id')
+        .eq('user_id', userId)
+        .in('poem_id', uniqueIds)
+        .then(({ data, error }) => {
+          if (!error && data) data.forEach(r => likedIds.add(r.poem_id));
+        })
+    );
+  }
+
+  if (userId && includeSaves) {
+    tasks.push(
+      supabase
+        .from('saved_poems')
+        .select('poem_id')
+        .eq('user_id', userId)
+        .in('poem_id', uniqueIds)
+        .then(({ data, error }) => {
+          if (!error && data) data.forEach(r => savedIds.add(r.poem_id));
+        })
+    );
+  }
+
+  await Promise.all(tasks);
+  return { likeCounts, commentCounts, likedIds, savedIds };
+}
 import { submitTurnstileWrite } from './utils/turnstile.js';
 
 /**
@@ -55,7 +154,7 @@ export async function fetchPoemsPaginated(options = {}) {
 
   let query = supabase
     .from('poems')
-    .select('*', { count: 'exact' })
+    .select(POEM_CARD_COLS, { count: 'exact' })
     .order(orderBy, { ascending });
 
   if (userId) query = query.eq('user_id', userId);
@@ -146,8 +245,9 @@ export async function fetchPoemsWithSmartSort(userId = null, options = {}) {
 }
 
 /**
- * Fetch poems with smart sorting and pagination support
- * Optimized: Uses server-side filtering when possible
+ * Fetch poems with smart sorting and pagination support.
+ * Optimized: uses server-side pagination & column projection instead of
+ * downloading up to 1,000 full poems on every visit/search.
  */
 export async function fetchPoemsWithSmartSortPaginated(options = {}) {
   const {
@@ -157,74 +257,82 @@ export async function fetchPoemsWithSmartSortPaginated(options = {}) {
     limit = 10
   } = options;
 
-  console.log('[fetchPoemsWithSmartSortPaginated] search:', search);
+  const cleanSearch = (search || '').trim();
+  const offset = (page - 1) * limit;
 
-  let query = supabase.from('poems').select('*', { count: 'exact' });
+  // When searching, use server-side filtering + pagination (only fetches `limit` rows!)
+  if (cleanSearch) {
+    const cleaned = cleanSearch.replace(/[*%]/g, '');
+    const pattern = /[,()"\\]/.test(cleaned)
+      ? `"*${cleaned.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}*"`
+      : `*${cleaned}*`;
+
+    let query = supabase
+      .from('poems')
+      .select(POEM_CARD_COLS, { count: 'exact' })
+      .order('created_at', { ascending: false });
+
+    if (userId) query = query.eq('user_id', userId);
+    if (cleaned) {
+      query = query.or(`title.ilike.${pattern},content.ilike.${pattern}`);
+    }
+    query = query.range(offset, offset + limit - 1);
+
+    const { data, error, count } = await query;
+    if (error) throw error;
+    const total = typeof count === 'number' ? count : (data || []).length;
+
+    return {
+      data: data || [],
+      total,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+      hasNextPage: page < Math.ceil(total / limit),
+      hasPrevPage: page > 1
+    };
+  }
+
+  // Unfiltered Discover: fetch ONLY the requested page (limit rows), then keep
+  // recent poems (last 2 days) ordered newest-first and shuffle older poems within the page.
+  let query = supabase
+    .from('poems')
+    .select(POEM_CARD_COLS, { count: 'exact' })
+    .order('created_at', { ascending: false })
+    .range(offset, offset + limit - 1);
+
   if (userId) query = query.eq('user_id', userId);
-  
+
   const { data, error, count } = await query;
   if (error) throw error;
-  
-  console.log('[fetchPoemsWithSmartSortPaginated] fetched poems:', data?.length);
-  
-  let filteredPoems = data;
-  
-  // Client-side search filtering for title, content, and tags
-  if (search && search.trim()) {
-    const searchLower = search.trim().toLowerCase();
-    console.log('[fetchPoemsWithSmartSortPaginated] filtering with:', searchLower);
-    filteredPoems = data.filter(poem => {
-      const titleMatch = poem.title && poem.title.toLowerCase().includes(searchLower);
-      const contentMatch = poem.content && poem.content.toLowerCase().includes(searchLower);
-      let tagMatch = false;
-      if (poem.tags) {
-        if (Array.isArray(poem.tags)) {
-          tagMatch = poem.tags.some(tag => tag && tag.toLowerCase().includes(searchLower));
-        } else if (typeof poem.tags === 'string') {
-          tagMatch = poem.tags.toLowerCase().includes(searchLower);
-        }
-      }
-      return titleMatch || contentMatch || tagMatch;
-    });
-    console.log('[fetchPoemsWithSmartSortPaginated] filtered to:', filteredPoems.length);
-  }
-  
-  // Separate recent poems (last 2 days) from older ones
-  const now = new Date();
-  const twoDaysAgo = new Date(now.getTime() - (2 * 24 * 60 * 60 * 1000));
-  
+
+  const pageRows = data || [];
+  const total = typeof count === 'number' ? count : pageRows.length;
+  const twoDaysAgo = Date.now() - (2 * 24 * 60 * 60 * 1000);
+
   const recentPoems = [];
   const olderPoems = [];
-  
-  filteredPoems.forEach(poem => {
-    const poemDate = new Date(poem.created_at);
-    if (poemDate >= twoDaysAgo) {
+  for (const poem of pageRows) {
+    if (new Date(poem.created_at).getTime() >= twoDaysAgo) {
       recentPoems.push(poem);
     } else {
       olderPoems.push(poem);
     }
-  });
-  
-  // Sort recent poems by creation date (newest first)
-  recentPoems.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-  
-  // Shuffle older poems randomly
-  const shuffledOlderPoems = [...olderPoems].sort(() => Math.random() - 0.5);
-  
-  // Combine: recent poems first, then randomized older poems
-  const allPoems = [...recentPoems, ...shuffledOlderPoems];
-  
-  // Apply pagination to the combined and sorted results
-  const offset = (page - 1) * limit;
-  const paginatedPoems = allPoems.slice(offset, offset + limit);
-  
+  }
+
+  // Shuffle older poems within the page using Fisher-Yates
+  for (let i = olderPoems.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [olderPoems[i], olderPoems[j]] = [olderPoems[j], olderPoems[i]];
+  }
+
   return {
-    data: paginatedPoems,
-    total: filteredPoems.length,
+    data: [...recentPoems, ...olderPoems],
+    total,
     page,
     limit,
-    totalPages: Math.ceil(filteredPoems.length / limit),
-    hasNextPage: page < Math.ceil(filteredPoems.length / limit),
+    totalPages: Math.max(1, Math.ceil(total / limit)),
+    hasNextPage: page < Math.ceil(total / limit),
     hasPrevPage: page > 1
   };
 }
@@ -304,29 +412,66 @@ export function subscribeToPoems(callback, userId = null) {
   return channel;
 }
 
+// ---- Most viewed poem across the entire database (server-sorted, no 1,000-row cap) ----
+export async function fetchMostViewedPoem() {
+  const { data: poem, error } = await supabase
+    .from('poems')
+    .select('id,title,content,user_id,views_count,created_at')
+    .order('views_count', { ascending: false, nullsFirst: false })
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw error;
+  if (!poem) return null;
+
+  const { count: likesCount, error: likeErr } = await supabase
+    .from('likes')
+    .select('*', { count: 'exact', head: true })
+    .eq('poem_id', poem.id);
+
+  return {
+    ...poem,
+    _likes: !likeErr && typeof likesCount === 'number' ? likesCount : 0,
+    _views: poem.views_count || 0,
+  };
+}
+
 // ---- Trending: poems ranked by engagement (likes + comments + views) ----
+// Optimized: fetches top candidates sorted by views_count (no 1,000-row miss),
+// fetches engagement only for those candidates, and caches for 60s.
 export async function fetchTrendingPoems(limit = 50) {
-  // Fetch all poems
-  const { data: poems, error } = await supabase.from('poems').select('*');
+  if (
+    _trendingCache &&
+    _trendingCache.limit >= limit &&
+    (Date.now() - _trendingCache.fetchedAt) < TRENDING_CACHE_TTL_MS
+  ) {
+    return _trendingCache.data.slice(0, limit);
+  }
+
+  const candidateLimit = Math.max(limit * 3, 150);
+  const { data: poems, error } = await supabase
+    .from('poems')
+    .select(POEM_CARD_COLS)
+    .order('views_count', { ascending: false, nullsFirst: false })
+    .order('created_at', { ascending: false })
+    .limit(candidateLimit);
   if (error) throw error;
   if (!poems || poems.length === 0) return [];
 
-  // Fetch like counts
-  const { data: likeCounts, error: likeErr } = await supabase
-    .from('likes')
-    .select('poem_id');
+  const candidateIds = poems.map(p => p.id);
+  const [likesRes, commentsRes] = await Promise.all([
+    supabase.from('likes').select('poem_id').in('poem_id', candidateIds),
+    supabase.from('comments').select('poem_id').in('poem_id', candidateIds),
+  ]);
+
   const likeMap = {};
-  if (!likeErr && likeCounts) {
-    likeCounts.forEach(l => { likeMap[l.poem_id] = (likeMap[l.poem_id] || 0) + 1; });
+  if (!likesRes.error && likesRes.data) {
+    likesRes.data.forEach(l => { likeMap[l.poem_id] = (likeMap[l.poem_id] || 0) + 1; });
   }
 
-  // Fetch comment counts
-  const { data: commentCounts, error: commentErr } = await supabase
-    .from('comments')
-    .select('poem_id');
   const commentMap = {};
-  if (!commentErr && commentCounts) {
-    commentCounts.forEach(c => { commentMap[c.poem_id] = (commentMap[c.poem_id] || 0) + 1; });
+  if (!commentsRes.error && commentsRes.data) {
+    commentsRes.data.forEach(c => { commentMap[c.poem_id] = (commentMap[c.poem_id] || 0) + 1; });
   }
 
   // Score = likes*3 + comments*2 + views*1
@@ -339,7 +484,9 @@ export async function fetchTrendingPoems(limit = 50) {
   }));
   scored.sort((a, b) => b._score - a._score);
 
-  return scored.slice(0, limit);
+  const result = scored.slice(0, limit);
+  _trendingCache = { fetchedAt: Date.now(), limit, data: result };
+  return result;
 }
 
 // ---- Liked poems for a user, most recent like first ----
@@ -353,7 +500,7 @@ export async function fetchLikedPoems(userId) {
   if (!likes || likes.length === 0) return [];
 
   const poemIds = likes.map(l => l.poem_id);
-  const { data: poems, error } = await supabase.from('poems').select('*').in('id', poemIds);
+  const { data: poems, error } = await supabase.from('poems').select(POEM_CARD_COLS).in('id', poemIds);
   if (error) throw error;
 
   // Maintain order by like date
@@ -383,7 +530,7 @@ export async function fetchViewHistory(userId) {
   });
 
   const poemIds = uniqueViews.map(v => v.poem_id);
-  const { data: poems, error: pErr } = await supabase.from('poems').select('*').in('id', poemIds);
+  const { data: poems, error: pErr } = await supabase.from('poems').select(POEM_CARD_COLS).in('id', poemIds);
   if (pErr) throw pErr;
 
   const poemMap = {};
@@ -409,7 +556,7 @@ export async function fetchSavedPoems(userId) {
   if (!data || data.length === 0) return [];
 
   const poemIds = [...new Set(data.map(s => s.poem_id))];
-  const { data: poems, error: pErr } = await supabase.from('poems').select('*').in('id', poemIds);
+  const { data: poems, error: pErr } = await supabase.from('poems').select(POEM_CARD_COLS).in('id', poemIds);
   if (pErr) throw pErr;
 
   const poemMap = {};
@@ -467,5 +614,14 @@ export async function moveSavedPoemToCollection(poemId, userId, collectionId) {
     .update({ collection_id: collectionId })
     .eq('poem_id', poemId)
     .eq('user_id', userId);
+  if (error) throw error;
+}
+
+export async function clearCollectionFromSavedPoems(userId, collectionId) {
+  const { error } = await supabase
+    .from('saved_poems')
+    .update({ collection_id: null })
+    .eq('user_id', userId)
+    .eq('collection_id', collectionId);
   if (error) throw error;
 }

@@ -1,9 +1,23 @@
 // views/home.js
 // Home view matching the Unblot UI design — hero, sidebar, enhanced cards
-import { fetchPoemsPaginated } from '../poems.js';
+import {
+  fetchPoemsPaginated,
+  fetchPoemCardMetadata,
+  savePoem,
+  unsavePoem,
+  fetchCollections,
+  createCollection,
+} from '../poems.js';
+import { likePoem, unlikePoem } from '../likes.js';
+import { fetchComments, addComment, deleteComment, updateComment, renderCommentItem } from '../comments.js';
+import { currentUser } from '../auth.js';
 import { supabase } from '../utils/supabase.js';
 import { utils } from '../utils.js';
 import { poemPath } from '../shared/site.js';
+
+// Cache hero stats + daily prompt for 5 minutes so revisiting /feed costs 0 extra queries
+let _heroMetaCache = null;
+const HERO_META_TTL_MS = 5 * 60 * 1000;
 
 // Color palette for avatars
 const AVATAR_COLORS = ['#8b5cf6','#ec4899','#f59e0b','#22c55e','#3b82f6','#ef4444','#14b8a6','#f97316'];
@@ -49,6 +63,26 @@ async function getDailyPromptFromDB() {
   }
 }
 
+async function getHeroMetadata() {
+  if (_heroMetaCache && (Date.now() - _heroMetaCache.fetchedAt) < HERO_META_TTL_MS) {
+    return _heroMetaCache.data;
+  }
+
+  const [likesRes, viewsRes, dbPrompt] = await Promise.all([
+    supabase.from('likes').select('*', { count: 'exact', head: true }).catch(() => ({ count: 0 })),
+    supabase.from('poems').select('views_count').catch(() => ({ data: [] })),
+    getDailyPromptFromDB(),
+  ]);
+
+  const totalLikes = !likesRes?.error && typeof likesRes?.count === 'number' ? likesRes.count : 0;
+  const totalViews = (viewsRes?.data || []).reduce((sum, r) => sum + (r.views_count || 0), 0);
+  const prompt = dbPrompt || getFallbackPrompt();
+
+  const data = { totalLikes, totalViews, prompt };
+  _heroMetaCache = { fetchedAt: Date.now(), data };
+  return data;
+}
+
 export async function renderHome(dom, page = 1) {
   const BATCH_SIZE = 10;
 
@@ -56,9 +90,13 @@ export async function renderHome(dom, page = 1) {
   utils.showLoading(dom, true);
 
   try {
-    // Fetch first batch + totals
-    const result = await fetchPoemsPaginated({ page: 1, limit: BATCH_SIZE });
+    // Fetch first batch + cached hero metadata in parallel
+    const [result, heroMeta] = await Promise.all([
+      fetchPoemsPaginated({ page: 1, limit: BATCH_SIZE }),
+      getHeroMetadata(),
+    ]);
     const { data: poems, total: totalCount, hasNextPage } = result;
+    const { totalLikes, totalViews, prompt } = heroMeta;
 
     // Track infinite-scroll state
     let currentPage = 1;
@@ -66,30 +104,7 @@ export async function renderHome(dom, page = 1) {
     let isLoadingMore = false;
     let hasMore = hasNextPage;
 
-    // Determine user state
-    let currentUser = null;
-    try {
-      const authMod = await import('../auth.js');
-      currentUser = authMod.currentUser;
-    } catch(e) {}
-
     const totalPoems = totalCount || poems.length;
-
-    // Fetch real total likes from database
-    let totalLikes = 0;
-    try {
-      const { count, error } = await supabase.from('likes').select('*', { count: 'exact', head: true });
-      if (!error) totalLikes = count || 0;
-    } catch(e) {}
-
-    // Fetch real total views from poems data
-    let totalViews = 0;
-    try {
-      const { data: viewRows } = await supabase.from('poems').select('views_count');
-      totalViews = (viewRows || []).reduce((sum, r) => sum + (r.views_count || 0), 0);
-    } catch(e) {}
-
-    const prompt = (await getDailyPromptFromDB()) || getFallbackPrompt();
 
     // === BUILD HERO ===
     let heroHtml = '';
@@ -268,22 +283,24 @@ export async function renderHome(dom, page = 1) {
     // Use IntersectionObserver to trigger loading
     if (sentinelEl && hasMore) {
       const observer = new IntersectionObserver((entries) => {
+        if (!document.contains(sentinelEl)) {
+          observer.disconnect();
+          return;
+        }
         if (entries[0].isIntersecting && hasMore && !isLoadingMore) {
           loadMorePoems();
         }
       }, { rootMargin: '300px' });
       observer.observe(sentinelEl);
-
-      // Clean up observer when navigating away
-      const hashHandler = () => {
-        observer.disconnect();
-        window.removeEventListener('hashchange', hashHandler);
-      };
-      window.addEventListener('hashchange', hashHandler);
     }
 
-    // === INTERACTION WIRING FUNCTION (reusable for each batch) ===
-    function attachPoemInteractions(poemBatch, dom) {
+    // === INTERACTION WIRING FUNCTION (batched: 2-3 queries per batch instead of 4 * N) ===
+    let exportPoemAsImage = null;
+    import('../utils/imageExport.js').then(mod => { exportPoemAsImage = mod.exportPoemAsImage; });
+
+    async function attachPoemInteractions(poemBatch, dom) {
+      if (!poemBatch || !poemBatch.length) return;
+
       // Prompt day tag click handlers
       dom.app.querySelectorAll('.prompt-day-tag').forEach(tag => {
         if (!tag.dataset.bound) {
@@ -306,250 +323,252 @@ export async function renderHome(dom, page = 1) {
         }
       });
 
-      // Like & comment counts
-      import('../likes.js').then(({ fetchLikeCount }) => {
-        import('../comments.js').then(({ fetchComments }) => {
-          poemBatch.forEach(async poem => {
-            const likeCount = await fetchLikeCount(poem.id);
-            const likeCountSpan = dom.app.querySelector(`#like-count-${poem.id}`);
-            if (likeCountSpan) likeCountSpan.textContent = likeCount;
+      // Batch-fetch like counts, comment counts, user likes, and user saves in 2-3 total queries
+      const poemIds = poemBatch.map(p => p.id);
+      const { likeCounts, commentCounts, likedIds, savedIds } = await fetchPoemCardMetadata(
+        poemIds,
+        currentUser?.id || null
+      );
 
-            const comments = await fetchComments(poem.id);
-            const commentsCountSpan = dom.app.querySelector(`#comments-count-${poem.id}`);
-            if (commentsCountSpan) commentsCountSpan.textContent = comments.length;
-          });
-        });
-      });
+      poemBatch.forEach(poem => {
+        let likeCount = likeCounts[poem.id] || 0;
+        let isLiked = likedIds.has(poem.id);
+        let isSaved = savedIds.has(poem.id);
 
-      // Like, comment, share, export logic
-      let exportPoemAsImage;
-      import('../utils/imageExport.js').then(mod => { exportPoemAsImage = mod.exportPoemAsImage; });
-      import('../auth.js').then(({ currentUser }) => {
-        import('../comments.js').then(({ fetchComments, addComment, deleteComment, updateComment, renderCommentItem }) => {
-          poemBatch.forEach(poem => {
-            // Like buttons
-            import('../likes.js').then(({ hasUserLiked, likePoem, unlikePoem, fetchLikeCount }) => {
-              const likeBtn = dom.app.querySelector(`.like-btn[data-id='${poem.id}']`);
-              const likeCountSpan = dom.app.querySelector(`#like-count-${poem.id}`);
-              if (!likeBtn) return;
-              (async () => {
-                if (currentUser) {
-                  const liked = await hasUserLiked(poem.id, currentUser.id);
-                  if (liked) likeBtn.classList.add('like-active');
-                  likeBtn.onclick = async () => {
-                    const isLiked = await hasUserLiked(poem.id, currentUser.id);
-                    if (isLiked) {
-                      await unlikePoem(poem.id, currentUser.id);
-                      likeBtn.classList.remove('like-active');
-                    } else {
-                      await likePoem(poem.id, currentUser.id, poem.user_id);
-                      likeBtn.classList.add('like-active');
-                    }
-                    const newCount = await fetchLikeCount(poem.id);
-                    if (likeCountSpan) likeCountSpan.textContent = newCount;
-                  };
-                } else {
-                  likeBtn.onclick = () => utils.showModal(dom, 'Login to like poems!');
+        const likeCountSpan = dom.app.querySelector(`#like-count-${poem.id}`);
+        if (likeCountSpan) likeCountSpan.textContent = likeCount;
+
+        const commentsCountSpan = dom.app.querySelector(`#comments-count-${poem.id}`);
+        if (commentsCountSpan) commentsCountSpan.textContent = commentCounts[poem.id] || 0;
+
+        // Like button (optimistic local state — 1 write instead of 3-4 queries)
+        const likeBtn = dom.app.querySelector(`.like-btn[data-id='${poem.id}']`);
+        if (likeBtn) {
+          if (isLiked) likeBtn.classList.add('like-active');
+          likeBtn.onclick = async () => {
+            if (!currentUser) {
+              utils.showModal(dom, 'Login to like poems!');
+              return;
+            }
+            if (likeBtn.disabled) return;
+            likeBtn.disabled = true;
+            try {
+              if (isLiked) {
+                await unlikePoem(poem.id, currentUser.id);
+                isLiked = false;
+                likeCount = Math.max(0, likeCount - 1);
+                likeBtn.classList.remove('like-active');
+              } else {
+                await likePoem(poem.id, currentUser.id, poem.user_id);
+                isLiked = true;
+                likeCount += 1;
+                likeBtn.classList.add('like-active');
+              }
+              if (likeCountSpan) likeCountSpan.textContent = likeCount;
+            } catch (err) {
+              utils.showToast(dom, 'Failed to update like', 2500, 'error');
+            } finally {
+              likeBtn.disabled = false;
+            }
+          };
+        }
+
+        // Share button
+        const shareBtn = dom.app.querySelector(`.share-btn[data-id='${poem.id}']`);
+        if (shareBtn) {
+          shareBtn.onclick = () => {
+            const url = window.location.origin + poemPath(poem);
+            utils.showModal(dom, 'Share this poem', [
+              {
+                label: 'Copy Link',
+                class: 'nav-btn px-2 py-1 text-xs',
+                onClick: () => {
+                  navigator.clipboard.writeText(url);
+                  utils.showToast(dom, 'Link copied!');
+                  utils.hideModal(dom);
                 }
-              })();
-            });
+              },
+              {
+                label: 'Download as Image',
+                class: 'nav-btn px-2 py-1 text-xs',
+                onClick: async () => {
+                  utils.hideModal(dom);
+                  if (exportPoemAsImage) await exportPoemAsImage(poem.id);
+                }
+              }
+            ]);
+          };
+        }
 
-            // Share button
-            const shareBtn = dom.app.querySelector(`.share-btn[data-id='${poem.id}']`);
-            if (shareBtn) {
-              shareBtn.onclick = () => {
-                const url = window.location.origin + poemPath(poem);
-                utils.showModal(dom, 'Share this poem', [
-                  {
-                    label: 'Copy Link',
-                    class: 'nav-btn px-2 py-1 text-xs',
-                    onClick: () => {
-                      navigator.clipboard.writeText(url);
-                      utils.showToast(dom, 'Link copied!');
-                      utils.hideModal(dom);
-                    }
-                  },
-                  {
-                    label: 'Download as Image',
-                    class: 'nav-btn px-2 py-1 text-xs',
-                    onClick: async () => {
-                      utils.hideModal(dom);
-                      if (exportPoemAsImage) await exportPoemAsImage(poem.id);
-                    }
+        // Save/bookmark button
+        const saveBtn = dom.app.querySelector(`.save-btn[data-id='${poem.id}']`);
+        if (saveBtn && currentUser) {
+          if (isSaved) saveBtn.classList.add('save-active');
+          saveBtn.onclick = async () => {
+            if (isSaved) {
+              await unsavePoem(poem.id, currentUser.id);
+              isSaved = false;
+              saveBtn.classList.remove('save-active');
+              utils.showToast(dom, 'Removed from saved');
+            } else {
+              const collections = await fetchCollections(currentUser.id);
+              if (collections.length === 0) {
+                dom.modalMessage.innerHTML = `
+                  <h3 style="margin-bottom:1rem;font-size:1.1rem;color:var(--text-primary);">Create your first collection</h3>
+                  <p style="margin-bottom:1rem;color:var(--text-secondary);font-size:0.9rem;">Collections help organize your saved poems.</p>
+                  <input id="new-collection-name" class="modern-input" type="text" placeholder="Collection name" style="width:100%;margin-bottom:0.75rem;padding:0.5rem 1rem;font-size:0.9rem;" />
+                  <input id="new-collection-desc" class="modern-input" type="text" placeholder="Description (optional)" style="width:100%;margin-bottom:1rem;padding:0.5rem 1rem;font-size:0.9rem;" />`;
+                dom.modalActions.innerHTML = `
+                  <button id="cancel-create-collection" class="action-btn action-btn-secondary" style="padding:0.4rem 1rem;font-size:0.85rem;">Save Unsorted</button>
+                  <button id="confirm-create-collection" class="action-btn action-btn-primary" style="padding:0.4rem 1rem;font-size:0.85rem;">Create & Save</button>`;
+                dom.modalBg.classList.remove('hidden');
+                document.getElementById('new-collection-name')?.focus();
+                document.getElementById('cancel-create-collection')?.addEventListener('click', async () => {
+                  utils.hideModal(dom);
+                  await savePoem(poem.id, currentUser.id, null);
+                  isSaved = true;
+                  saveBtn.classList.add('save-active');
+                  utils.showToast(dom, 'Saved to Unsorted');
+                });
+                document.getElementById('confirm-create-collection')?.addEventListener('click', async () => {
+                  const name = document.getElementById('new-collection-name')?.value.trim();
+                  if (!name) return;
+                  const desc = document.getElementById('new-collection-desc')?.value.trim() || '';
+                  try {
+                    const newCol = await createCollection(currentUser.id, name, desc);
+                    await savePoem(poem.id, currentUser.id, newCol.id);
+                    isSaved = true;
+                    saveBtn.classList.add('save-active');
+                    utils.hideModal(dom);
+                    utils.showToast(dom, `Saved to "${name}"`);
+                  } catch (err) {
+                    utils.showToast(dom, 'Failed to create collection: ' + (err.message || err), 3000, 'error');
                   }
-                ]);
-              };
-            }
-
-            // Save/bookmark button
-            const saveBtn = dom.app.querySelector(`.save-btn[data-id='${poem.id}']`);
-            if (saveBtn && currentUser) {
-              import('../poems.js').then(({ hasUserSaved, savePoem, unsavePoem, fetchCollections, createCollection }) => {
-                (async () => {
-                  const saved = await hasUserSaved(poem.id, currentUser.id);
-                  if (saved) saveBtn.classList.add('save-active');
-                  saveBtn.onclick = async () => {
-                    const isSaved = await hasUserSaved(poem.id, currentUser.id);
-                    if (isSaved) {
-                      await unsavePoem(poem.id, currentUser.id);
-                      saveBtn.classList.remove('save-active');
-                      utils.showToast(dom, 'Removed from saved');
-                    } else {
-                      // Fetch collections to prompt user where to save
-                      const collections = await fetchCollections(currentUser.id);
-                      if (collections.length === 0) {
-                        // No collections - prompt to create one
-                        dom.modalMessage.innerHTML = `
-                          <h3 style="margin-bottom:1rem;font-size:1.1rem;color:var(--text-primary);">Create your first collection</h3>
-                          <p style="margin-bottom:1rem;color:var(--text-secondary);font-size:0.9rem;">Collections help organize your saved poems.</p>
-                          <input id="new-collection-name" class="modern-input" type="text" placeholder="Collection name" style="width:100%;margin-bottom:0.75rem;padding:0.5rem 1rem;font-size:0.9rem;" />
-                          <input id="new-collection-desc" class="modern-input" type="text" placeholder="Description (optional)" style="width:100%;margin-bottom:1rem;padding:0.5rem 1rem;font-size:0.9rem;" />`;
-                        dom.modalActions.innerHTML = `
-                          <button id="cancel-create-collection" class="action-btn action-btn-secondary" style="padding:0.4rem 1rem;font-size:0.85rem;">Save Unsorted</button>
-                          <button id="confirm-create-collection" class="action-btn action-btn-primary" style="padding:0.4rem 1rem;font-size:0.85rem;">Create & Save</button>`;
-                        dom.modalBg.classList.remove('hidden');
-                        document.getElementById('new-collection-name')?.focus();
-                        document.getElementById('cancel-create-collection')?.addEventListener('click', async () => {
-                          utils.hideModal(dom);
-                          await savePoem(poem.id, currentUser.id, null);
-                          saveBtn.classList.add('save-active');
-                          utils.showToast(dom, 'Saved to Unsorted');
-                        });
-                        document.getElementById('confirm-create-collection')?.addEventListener('click', async () => {
-                          const name = document.getElementById('new-collection-name')?.value.trim();
-                          if (!name) return;
-                          const desc = document.getElementById('new-collection-desc')?.value.trim() || '';
-                          try {
-                            const newCol = await createCollection(currentUser.id, name, desc);
-                            await savePoem(poem.id, currentUser.id, newCol.id);
-                            saveBtn.classList.add('save-active');
-                            utils.hideModal(dom);
-                            utils.showToast(dom, `Saved to "${name}"`);
-                          } catch (err) {
-                            utils.showToast(dom, 'Failed to create collection: ' + (err.message || err), 3000, 'error');
-                          }
-                        });
-                      } else {
-                        // Collections exist - show selection
-                        dom.modalMessage.innerHTML = `
-                          <h3 style="margin-bottom:1rem;font-size:1.1rem;color:var(--text-primary);">Save to collection</h3>
-                          <select id="collection-select" class="modern-input" style="width:100%;padding:0.5rem 1rem;font-size:0.9rem;margin-bottom:1rem;">
-                            <option value="">Unsorted</option>
-                            ${collections.map(c => `<option value="${c.id}">${utils.escapeHTML(c.name)}</option>`).join('')}
-                          </select>`;
-                        dom.modalActions.innerHTML = `
-                          <button id="cancel-save" class="action-btn action-btn-secondary" style="padding:0.4rem 1rem;font-size:0.85rem;">Cancel</button>
-                          <button id="confirm-save" class="action-btn action-btn-primary" style="padding:0.4rem 1rem;font-size:0.85rem;">Save</button>`;
-                        dom.modalBg.classList.remove('hidden');
-                        document.getElementById('collection-select')?.focus();
-                        document.getElementById('cancel-save')?.addEventListener('click', () => utils.hideModal(dom));
-                        document.getElementById('confirm-save')?.addEventListener('click', async () => {
-                          const selectedId = document.getElementById('collection-select')?.value || null;
-                          try {
-                            await savePoem(poem.id, currentUser.id, selectedId);
-                            saveBtn.classList.add('save-active');
-                            utils.hideModal(dom);
-                            const collectionName = selectedId ? collections.find(c => c.id === selectedId)?.name : 'Unsorted';
-                            utils.showToast(dom, `Saved to ${collectionName}`);
-                          } catch (err) {
-                            utils.showToast(dom, 'Failed to save: ' + (err.message || err), 3000, 'error');
-                          }
-                        });
-                      }
-                    }
-                  };
-                })();
-              });
-            } else if (saveBtn) {
-              saveBtn.onclick = () => utils.showModal(dom, 'Login to save poems!');
-            }
-
-            // Comments logic
-            const commentsList = dom.app.querySelector(`#comments-list-${poem.id}`);
-            const commentsSection = dom.app.querySelector(`#comments-section-${poem.id}`);
-            const toggleCommentsBtn = dom.app.querySelector(`.toggle-comments-btn[data-id='${poem.id}']`);
-            let commentsVisible = false;
-            let comments = [];
-
-            async function renderComments() {
-              comments = await fetchComments(poem.id);
-              commentsList.innerHTML = comments.length === 0
-                ? '<li style="font-size: 0.75rem; color: var(--text-muted); padding: 0.5rem 0; font-style: italic;">No comments yet.</li>'
-                : comments.map(c => renderCommentItem(c, poem.user_id, currentUser)).join('');
-
-              commentsList.querySelectorAll('.edit-comment-btn').forEach(btn => {
-                btn.onclick = () => {
-                  const cid = btn.getAttribute('data-cid');
-                  const orig = comments.find(c => c.id === cid);
-                  if (!orig) return;
-                  const editDiv = document.createElement('div');
-                  editDiv.innerHTML = `
-                    <input class="edit-comment-input modern-input" value="${utils.escapeHTML(orig.comment_text)}" style="font-size: 0.85rem; padding: 0.4rem 0.75rem; margin: 0.25rem 0;" />
-                    <div style="display: flex; gap: 0.5rem; margin-top: 0.25rem;">
-                      <button class="save-edit-btn action-btn action-btn-primary" style="padding: 0.25rem 0.75rem; font-size: 0.75rem;">Save</button>
-                      <button class="cancel-edit-btn action-btn action-btn-secondary" style="padding: 0.25rem 0.75rem; font-size: 0.75rem;">Cancel</button>
-                    </div>
-                  `;
-                  btn.parentElement.appendChild(editDiv);
-                  editDiv.querySelector('.save-edit-btn').onclick = async () => {
-                    const newText = editDiv.querySelector('.edit-comment-input').value.trim();
-                    if (newText && newText !== orig.comment_text) {
-                      await updateComment(cid, newText);
-                      await renderComments();
-                    }
-                  };
-                  editDiv.querySelector('.cancel-edit-btn').onclick = () => editDiv.remove();
-                };
-              });
-              commentsList.querySelectorAll('.delete-comment-btn').forEach(btn => {
-                btn.onclick = async () => {
-                  const cid = btn.getAttribute('data-cid');
-                  await deleteComment(cid);
-                  await renderComments();
-                };
-              });
-              const countSpan = dom.app.querySelector(`#comments-count-${poem.id}`);
-              if (countSpan) countSpan.textContent = comments.length;
-            }
-
-            if (toggleCommentsBtn) {
-              toggleCommentsBtn.onclick = async () => {
-                commentsVisible = !commentsVisible;
-                commentsSection.classList.toggle('hidden', !commentsVisible);
-                if (commentsVisible) await renderComments();
-              };
-            }
-
-            const commentForm = dom.app.querySelector(`.comment-form[data-id='${poem.id}']`);
-            if (commentForm) {
-              commentForm.onsubmit = async (e) => {
-                e.preventDefault();
-                const input = commentForm.querySelector('.comment-input');
-                const text = input.value.trim();
-                if (!text) return;
-                try {
-                  if (!currentUser || !currentUser.id) {
-                    utils.showModal(dom, 'Login to comment on poems!');
-                    return;
+                });
+              } else {
+                dom.modalMessage.innerHTML = `
+                  <h3 style="margin-bottom:1rem;font-size:1.1rem;color:var(--text-primary);">Save to collection</h3>
+                  <select id="collection-select" class="modern-input" style="width:100%;padding:0.5rem 1rem;font-size:0.9rem;margin-bottom:1rem;">
+                    <option value="">Unsorted</option>
+                    ${collections.map(c => `<option value="${c.id}">${utils.escapeHTML(c.name)}</option>`).join('')}
+                  </select>`;
+                dom.modalActions.innerHTML = `
+                  <button id="cancel-save" class="action-btn action-btn-secondary" style="padding:0.4rem 1rem;font-size:0.85rem;">Cancel</button>
+                  <button id="confirm-save" class="action-btn action-btn-primary" style="padding:0.4rem 1rem;font-size:0.85rem;">Save</button>`;
+                dom.modalBg.classList.remove('hidden');
+                document.getElementById('collection-select')?.focus();
+                document.getElementById('cancel-save')?.addEventListener('click', () => utils.hideModal(dom));
+                document.getElementById('confirm-save')?.addEventListener('click', async () => {
+                  const selectedId = document.getElementById('collection-select')?.value || null;
+                  try {
+                    await savePoem(poem.id, currentUser.id, selectedId);
+                    isSaved = true;
+                    saveBtn.classList.add('save-active');
+                    utils.hideModal(dom);
+                    const collectionName = selectedId ? collections.find(c => c.id === selectedId)?.name : 'Unsorted';
+                    utils.showToast(dom, `Saved to ${collectionName}`);
+                  } catch (err) {
+                    utils.showToast(dom, 'Failed to save: ' + (err.message || err), 3000, 'error');
                   }
-                  const addedComment = await addComment({ poem_id: poem.id, user_id: currentUser.id, comment_text: text, poem_author_id: poem.user_id });
-                  if (!addedComment) return;
-                  input.value = '';
+                });
+              }
+            }
+          };
+        } else if (saveBtn) {
+          saveBtn.onclick = () => utils.showModal(dom, 'Login to save poems!');
+        }
+
+        // Comments logic (loaded lazily only when user opens comments)
+        const commentsList = dom.app.querySelector(`#comments-list-${poem.id}`);
+        const commentsSection = dom.app.querySelector(`#comments-section-${poem.id}`);
+        const toggleCommentsBtn = dom.app.querySelector(`.toggle-comments-btn[data-id='${poem.id}']`);
+        let commentsVisible = false;
+        let comments = [];
+
+        async function renderComments() {
+          comments = await fetchComments(poem.id);
+          commentsList.innerHTML = comments.length === 0
+            ? '<li style="font-size: 0.75rem; color: var(--text-muted); padding: 0.5rem 0; font-style: italic;">No comments yet.</li>'
+            : comments.map(c => renderCommentItem(c, poem.user_id, currentUser)).join('');
+
+          commentsList.querySelectorAll('.edit-comment-btn').forEach(btn => {
+            btn.onclick = () => {
+              const cid = btn.getAttribute('data-cid');
+              const orig = comments.find(c => c.id === cid);
+              if (!orig) return;
+              const editDiv = document.createElement('div');
+              editDiv.innerHTML = `
+                <input class="edit-comment-input modern-input" value="${utils.escapeHTML(orig.comment_text)}" style="font-size: 0.85rem; padding: 0.4rem 0.75rem; margin: 0.25rem 0;" />
+                <div style="display: flex; gap: 0.5rem; margin-top: 0.25rem;">
+                  <button class="save-edit-btn action-btn action-btn-primary" style="padding: 0.25rem 0.75rem; font-size: 0.75rem;">Save</button>
+                  <button class="cancel-edit-btn action-btn action-btn-secondary" style="padding: 0.25rem 0.75rem; font-size: 0.75rem;">Cancel</button>
+                </div>
+              `;
+              btn.parentElement.appendChild(editDiv);
+              editDiv.querySelector('.save-edit-btn').onclick = async () => {
+                const newText = editDiv.querySelector('.edit-comment-input').value.trim();
+                if (newText && newText !== orig.comment_text) {
+                  await updateComment(cid, newText);
                   await renderComments();
-                } catch (err) {
-                  utils.showModal(dom, 'Failed to add comment: ' + (err.message || err));
                 }
               };
-            }
+              editDiv.querySelector('.cancel-edit-btn').onclick = () => editDiv.remove();
+            };
           });
-        });
+          commentsList.querySelectorAll('.delete-comment-btn').forEach(btn => {
+            btn.onclick = async () => {
+              const cid = btn.getAttribute('data-cid');
+              await deleteComment(cid);
+              await renderComments();
+            };
+          });
+          const countSpan = dom.app.querySelector(`#comments-count-${poem.id}`);
+          if (countSpan) countSpan.textContent = comments.length;
+        }
+
+        if (toggleCommentsBtn) {
+          toggleCommentsBtn.onclick = async () => {
+            commentsVisible = !commentsVisible;
+            commentsSection.classList.toggle('hidden', !commentsVisible);
+            if (commentsVisible) await renderComments();
+          };
+        }
+
+        const commentForm = dom.app.querySelector(`.comment-form[data-id='${poem.id}']`);
+        if (commentForm) {
+          commentForm.onsubmit = async (e) => {
+            e.preventDefault();
+            const input = commentForm.querySelector('.comment-input');
+            const text = input.value.trim();
+            if (!text) return;
+            try {
+              if (!currentUser || !currentUser.id) {
+                utils.showModal(dom, 'Login to comment on poems!');
+                return;
+              }
+              const addedComment = await addComment({ poem_id: poem.id, user_id: currentUser.id, comment_text: text, poem_author_id: poem.user_id });
+              if (!addedComment) return;
+              input.value = '';
+              await renderComments();
+            } catch (err) {
+              utils.showModal(dom, 'Failed to add comment: ' + (err.message || err));
+            }
+          };
+        }
       });
     }
 
     // === PROMPT COUNTDOWN TIMER ===
+    let countdownInterval = null;
     function updatePromptCountdown() {
       const countdownEl = document.getElementById('prompt-countdown');
-      if (!countdownEl) return;
+      if (!countdownEl) {
+        if (countdownInterval) {
+          clearInterval(countdownInterval);
+          countdownInterval = null;
+        }
+        return;
+      }
       
       // Get current time in Philippine timezone
       const nowPhilippine = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Manila' }));
@@ -574,7 +593,7 @@ export async function renderHome(dom, page = 1) {
     
     // Update countdown immediately and every second
     updatePromptCountdown();
-    const countdownInterval = setInterval(updatePromptCountdown, 1000);
+    countdownInterval = setInterval(updatePromptCountdown, 1000);
 
     // === DOM INTERACTION SETUP ===
     setTimeout(() => {

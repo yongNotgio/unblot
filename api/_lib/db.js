@@ -54,6 +54,21 @@ export async function listPoems({ limit = 20, offset = 0, order = 'created_at.de
   return res.json();
 }
 
+/** Fetch a page of poems + exact total count in a single PostgREST request. */
+export async function listPoemsWithCount({ limit = 20, offset = 0, order = 'created_at.desc' } = {}) {
+  const res = await rest(
+    `poems?select=${POEM_COLUMNS}&order=${encodeURIComponent(order)}&limit=${limit}&offset=${offset}`,
+    { headers: { Prefer: 'count=exact' } }
+  );
+  const range = res.headers.get('content-range') || '';
+  const total = Number(range.split('/')[1]);
+  const poems = await res.json();
+  return {
+    poems: Array.isArray(poems) ? poems : [],
+    total: Number.isFinite(total) ? total : (Array.isArray(poems) ? poems.length : 0),
+  };
+}
+
 /** Lightweight projection used to build the sitemap. */
 export async function listPoemStubs({ limit = 5000 } = {}) {
   const res = await rest(`poems?select=id,title,created_at&order=created_at.desc&limit=${limit}`);
@@ -74,10 +89,35 @@ export async function getEngagement(poemId) {
   return { likes, comments };
 }
 
+/** The single poem with the highest views_count across the entire database. */
+export async function getMostViewedPoem() {
+  try {
+    const res = await rest(
+      `poems?select=${POEM_COLUMNS},user_id&order=views_count.desc.nullslast,created_at.desc&limit=1`
+    );
+    const rows = await res.json();
+    if (!rows || !rows.length) return null;
+
+    const poem = rows[0];
+    const { likes, comments } = await getEngagement(poem.id);
+    return {
+      ...poem,
+      _likes: likes,
+      _comments: comments,
+      _views: poem.views_count || 0,
+    };
+  } catch (err) {
+    console.error('getMostViewedPoem error:', err);
+    return null;
+  }
+}
+
 /** The poem with the highest engagement score (likes, comments, views). */
 export async function getTopEngagedPoem() {
   try {
-    const res = await rest(`poems?select=${POEM_COLUMNS},user_id&order=views_count.desc&limit=10`);
+    const res = await rest(
+      `poems?select=${POEM_COLUMNS},user_id&order=views_count.desc.nullslast,created_at.desc&limit=10`
+    );
     const rows = await res.json();
     if (!rows || !rows.length) return null;
 

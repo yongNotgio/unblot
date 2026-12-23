@@ -1,5 +1,15 @@
-import { fetchPoemById, deletePoem, incrementPoemViews, recordPoemView } from '../poems.js';
-import { fetchComments, addComment, renderCommentItem } from '../comments.js';
+import {
+  fetchPoemById,
+  deletePoem,
+  incrementPoemViews,
+  recordPoemView,
+  hasUserSaved,
+  savePoem as savePoemFn,
+  unsavePoem as unsavePoemFn,
+  fetchCollections,
+  createCollection,
+} from '../poems.js';
+import { fetchComments, addComment, updateComment, deleteComment, renderCommentItem } from '../comments.js';
 import { fetchLikeCount, hasUserLiked, likePoem, unlikePoem } from '../likes.js';
 import { currentUser } from '../auth.js';
 import { utils } from '../utils.js';
@@ -28,15 +38,16 @@ export async function renderViewPoem(dom, poemId) {
       window.history.replaceState({}, '', canonical + window.location.search);
     }
 
-    await incrementPoemViews(poemId);
-    // Record view for history tracking (fire and forget)
+    // Increment views & record history once per visit (fire-and-forget); fetch engagement in parallel
+    incrementPoemViews(poemId).catch(() => {});
     if (currentUser) recordPoemView(poemId, currentUser.id).catch(() => {});
-    const [likeCount, comments] = await Promise.all([
+
+    let [likeCount, comments, userLiked, userSaved] = await Promise.all([
       fetchLikeCount(poemId),
-      fetchComments(poemId)
+      fetchComments(poemId),
+      currentUser ? hasUserLiked(poemId, currentUser.id) : Promise.resolve(false),
+      currentUser ? hasUserSaved(poemId, currentUser.id) : Promise.resolve(false),
     ]);
-    let userLiked = false;
-    if (currentUser) userLiked = await hasUserLiked(poemId, currentUser.id);
 
     setPoemSeo(poem, { likes: likeCount, comments: comments.length });
 
@@ -144,20 +155,36 @@ export async function renderViewPoem(dom, poemId) {
       });
     }
     
-    // Like button
-    document.getElementById('like-btn').onclick = async () => {
-      if (!currentUser) return utils.showModal(dom, 'Login to like poems!');
-      try {
-        if (userLiked) {
-          await unlikePoem(poemId, currentUser.id);
-        } else {
-          await likePoem(poemId, currentUser.id, poem.user_id);
+    // Like button — updates local DOM directly (1 write, no full re-render or duplicate view increment!)
+    const likeBtnEl = document.getElementById('like-btn');
+    if (likeBtnEl) {
+      likeBtnEl.onclick = async () => {
+        if (!currentUser) return utils.showModal(dom, 'Login to like poems!');
+        if (likeBtnEl.disabled) return;
+        likeBtnEl.disabled = true;
+        try {
+          if (userLiked) {
+            await unlikePoem(poemId, currentUser.id);
+            userLiked = false;
+            likeCount = Math.max(0, likeCount - 1);
+            likeBtnEl.classList.remove('liked');
+            likeBtnEl.style.color = 'var(--text-muted)';
+          } else {
+            await likePoem(poemId, currentUser.id, poem.user_id);
+            userLiked = true;
+            likeCount += 1;
+            likeBtnEl.classList.add('liked');
+            likeBtnEl.style.color = '#ef4444';
+          }
+          const span = likeBtnEl.querySelector('span');
+          if (span) span.textContent = likeCount;
+        } catch (err) {
+          utils.showModal(dom, 'Failed to update like: ' + (err.message || err));
+        } finally {
+          likeBtnEl.disabled = false;
         }
-        renderViewPoem(dom, poemId); // Refresh
-      } catch (err) {
-        utils.showModal(dom, 'Failed to update like: ' + (err.message || err));
-      }
-    };
+      };
+    }
     // Share button
     let exportPoemAsImage;
     import('../utils/imageExport.js').then(mod => { exportPoemAsImage = mod.exportPoemAsImage; });
@@ -185,85 +212,80 @@ export async function renderViewPoem(dom, poemId) {
         }
       ]);
     };
-    // Save/bookmark button
+    // Save/bookmark button (uses already-fetched userSaved state)
     const savePoemBtn = document.getElementById('save-poem-btn');
     if (savePoemBtn && currentUser) {
-      import('../poems.js').then(({ hasUserSaved, savePoem: savePoemFn, unsavePoem: unsavePoemFn, fetchCollections, createCollection }) => {
-        (async () => {
-          const saved = await hasUserSaved(poemId, currentUser.id);
-          if (saved) savePoemBtn.classList.add('save-active');
-          savePoemBtn.onclick = async () => {
-            const isSaved = await hasUserSaved(poemId, currentUser.id);
-            if (isSaved) {
-              await unsavePoemFn(poemId, currentUser.id);
-              savePoemBtn.classList.remove('save-active');
-              utils.showToast(dom, 'Removed from saved');
-            } else {
-              // Fetch collections to prompt user where to save
-              const collections = await fetchCollections(currentUser.id);
-              if (collections.length === 0) {
-                // No collections - prompt to create one
-                dom.modalMessage.innerHTML = `
-                  <h3 style="margin-bottom:1rem;font-size:1.1rem;color:var(--text-primary);">Create your first collection</h3>
-                  <p style="margin-bottom:1rem;color:var(--text-secondary);font-size:0.9rem;">Collections help organize your saved poems.</p>
-                  <input id="new-collection-name" class="modern-input" type="text" placeholder="Collection name" style="width:100%;margin-bottom:0.75rem;padding:0.5rem 1rem;font-size:0.9rem;" />
-                  <input id="new-collection-desc" class="modern-input" type="text" placeholder="Description (optional)" style="width:100%;margin-bottom:1rem;padding:0.5rem 1rem;font-size:0.9rem;" />`;
-                dom.modalActions.innerHTML = `
-                  <button id="cancel-create-collection" class="action-btn action-btn-secondary" style="padding:0.4rem 1rem;font-size:0.85rem;">Save Unsorted</button>
-                  <button id="confirm-create-collection" class="action-btn action-btn-primary" style="padding:0.4rem 1rem;font-size:0.85rem;">Create & Save</button>`;
-                dom.modalBg.classList.remove('hidden');
-                document.getElementById('new-collection-name')?.focus();
-                document.getElementById('cancel-create-collection')?.addEventListener('click', async () => {
-                  utils.hideModal(dom);
-                  await savePoemFn(poemId, currentUser.id, null);
-                  savePoemBtn.classList.add('save-active');
-                  utils.showToast(dom, 'Saved to Unsorted');
-                });
-                document.getElementById('confirm-create-collection')?.addEventListener('click', async () => {
-                  const name = document.getElementById('new-collection-name')?.value.trim();
-                  if (!name) return;
-                  const desc = document.getElementById('new-collection-desc')?.value.trim() || '';
-                  try {
-                    const newCol = await createCollection(currentUser.id, name, desc);
-                    await savePoemFn(poemId, currentUser.id, newCol.id);
-                    savePoemBtn.classList.add('save-active');
-                    utils.hideModal(dom);
-                    utils.showToast(dom, `Saved to "${name}"`);
-                  } catch (err) {
-                    utils.showToast(dom, 'Failed to create collection: ' + (err.message || err), 3000, 'error');
-                  }
-                });
-              } else {
-                // Collections exist - show selection
-                dom.modalMessage.innerHTML = `
-                  <h3 style="margin-bottom:1rem;font-size:1.1rem;color:var(--text-primary);">Save to collection</h3>
-                  <select id="collection-select" class="modern-input" style="width:100%;padding:0.5rem 1rem;font-size:0.9rem;margin-bottom:1rem;">
-                    <option value="">Unsorted</option>
-                    ${collections.map(c => `<option value="${c.id}">${utils.escapeHTML(c.name)}</option>`).join('')}
-                  </select>`;
-                dom.modalActions.innerHTML = `
-                  <button id="cancel-save" class="action-btn action-btn-secondary" style="padding:0.4rem 1rem;font-size:0.85rem;">Cancel</button>
-                  <button id="confirm-save" class="action-btn action-btn-primary" style="padding:0.4rem 1rem;font-size:0.85rem;">Save</button>`;
-                dom.modalBg.classList.remove('hidden');
-                document.getElementById('collection-select')?.focus();
-                document.getElementById('cancel-save')?.addEventListener('click', () => utils.hideModal(dom));
-                document.getElementById('confirm-save')?.addEventListener('click', async () => {
-                  const selectedId = document.getElementById('collection-select')?.value || null;
-                  try {
-                    await savePoemFn(poemId, currentUser.id, selectedId);
-                    savePoemBtn.classList.add('save-active');
-                    utils.hideModal(dom);
-                    const collectionName = selectedId ? collections.find(c => c.id === selectedId)?.name : 'Unsorted';
-                    utils.showToast(dom, `Saved to ${collectionName}`);
-                  } catch (err) {
-                    utils.showToast(dom, 'Failed to save: ' + (err.message || err), 3000, 'error');
-                  }
-                });
+      if (userSaved) savePoemBtn.classList.add('save-active');
+      savePoemBtn.onclick = async () => {
+        if (userSaved) {
+          await unsavePoemFn(poemId, currentUser.id);
+          userSaved = false;
+          savePoemBtn.classList.remove('save-active');
+          utils.showToast(dom, 'Removed from saved');
+        } else {
+          const collections = await fetchCollections(currentUser.id);
+          if (collections.length === 0) {
+            dom.modalMessage.innerHTML = `
+              <h3 style="margin-bottom:1rem;font-size:1.1rem;color:var(--text-primary);">Create your first collection</h3>
+              <p style="margin-bottom:1rem;color:var(--text-secondary);font-size:0.9rem;">Collections help organize your saved poems.</p>
+              <input id="new-collection-name" class="modern-input" type="text" placeholder="Collection name" style="width:100%;margin-bottom:0.75rem;padding:0.5rem 1rem;font-size:0.9rem;" />
+              <input id="new-collection-desc" class="modern-input" type="text" placeholder="Description (optional)" style="width:100%;margin-bottom:1rem;padding:0.5rem 1rem;font-size:0.9rem;" />`;
+            dom.modalActions.innerHTML = `
+              <button id="cancel-create-collection" class="action-btn action-btn-secondary" style="padding:0.4rem 1rem;font-size:0.85rem;">Save Unsorted</button>
+              <button id="confirm-create-collection" class="action-btn action-btn-primary" style="padding:0.4rem 1rem;font-size:0.85rem;">Create & Save</button>`;
+            dom.modalBg.classList.remove('hidden');
+            document.getElementById('new-collection-name')?.focus();
+            document.getElementById('cancel-create-collection')?.addEventListener('click', async () => {
+              utils.hideModal(dom);
+              await savePoemFn(poemId, currentUser.id, null);
+              userSaved = true;
+              savePoemBtn.classList.add('save-active');
+              utils.showToast(dom, 'Saved to Unsorted');
+            });
+            document.getElementById('confirm-create-collection')?.addEventListener('click', async () => {
+              const name = document.getElementById('new-collection-name')?.value.trim();
+              if (!name) return;
+              const desc = document.getElementById('new-collection-desc')?.value.trim() || '';
+              try {
+                const newCol = await createCollection(currentUser.id, name, desc);
+                await savePoemFn(poemId, currentUser.id, newCol.id);
+                userSaved = true;
+                savePoemBtn.classList.add('save-active');
+                utils.hideModal(dom);
+                utils.showToast(dom, `Saved to "${name}"`);
+              } catch (err) {
+                utils.showToast(dom, 'Failed to create collection: ' + (err.message || err), 3000, 'error');
               }
-            }
-          };
-        })();
-      });
+            });
+          } else {
+            dom.modalMessage.innerHTML = `
+              <h3 style="margin-bottom:1rem;font-size:1.1rem;color:var(--text-primary);">Save to collection</h3>
+              <select id="collection-select" class="modern-input" style="width:100%;padding:0.5rem 1rem;font-size:0.9rem;margin-bottom:1rem;">
+                <option value="">Unsorted</option>
+                ${collections.map(c => `<option value="${c.id}">${utils.escapeHTML(c.name)}</option>`).join('')}
+              </select>`;
+            dom.modalActions.innerHTML = `
+              <button id="cancel-save" class="action-btn action-btn-secondary" style="padding:0.4rem 1rem;font-size:0.85rem;">Cancel</button>
+              <button id="confirm-save" class="action-btn action-btn-primary" style="padding:0.4rem 1rem;font-size:0.85rem;">Save</button>`;
+            dom.modalBg.classList.remove('hidden');
+            document.getElementById('collection-select')?.focus();
+            document.getElementById('cancel-save')?.addEventListener('click', () => utils.hideModal(dom));
+            document.getElementById('confirm-save')?.addEventListener('click', async () => {
+              const selectedId = document.getElementById('collection-select')?.value || null;
+              try {
+                await savePoemFn(poemId, currentUser.id, selectedId);
+                userSaved = true;
+                savePoemBtn.classList.add('save-active');
+                utils.hideModal(dom);
+                const collectionName = selectedId ? collections.find(c => c.id === selectedId)?.name : 'Unsorted';
+                utils.showToast(dom, `Saved to ${collectionName}`);
+              } catch (err) {
+                utils.showToast(dom, 'Failed to save: ' + (err.message || err), 3000, 'error');
+              }
+            });
+          }
+        }
+      };
     } else if (savePoemBtn) {
       savePoemBtn.onclick = () => utils.showModal(dom, 'Login to save poems!');
     }
@@ -313,26 +335,9 @@ export async function renderViewPoem(dom, poemId) {
         }
       });
     }
-    if (commentForm) {
-      commentForm.onsubmit = async (e) => {
-        e.preventDefault();
-        if (!currentUser) {
-          utils.showModal(dom, 'Login to comment on poems!');
-          return;
-        }
-        const text = commentInput.value.trim();
-        if (!text) return;
-        try {
-          const addedComment = await addComment({ poem_id: poemId, user_id: currentUser.id, comment_text: text, poem_author_id: poem.user_id });
-          if (!addedComment) return;
-          renderViewPoem(dom, poemId); // Refresh
-        } catch (err) {
-          utils.showModal(dom, 'Failed to add comment: ' + (err.message || err));
-        }
-      };
-    }
-    // Edit/Delete comment logic
-    if (commentsList) {
+    // Comment list re-renderer (updates comments in place — no full poem reload or duplicate view increment!)
+    function bindCommentActions() {
+      if (!commentsList) return;
       commentsList.querySelectorAll('.edit-comment-btn').forEach(btn => {
         btn.onclick = () => {
           const cid = btn.getAttribute('data-cid');
@@ -348,27 +353,56 @@ export async function renderViewPoem(dom, poemId) {
           editDiv.querySelector('.save-edit-btn').onclick = async () => {
             const newText = editDiv.querySelector('.edit-comment-input').value.trim();
             if (newText && newText !== orig.comment_text) {
-              // You need to import updateComment from comments.js if not already
-              const { updateComment } = await import('../comments.js');
               await updateComment(cid, newText);
-              renderViewPoem(dom, poemId); // Refresh
+              orig.comment_text = newText;
+              renderCommentsInPlace();
             }
           };
-          editDiv.querySelector('.cancel-edit-btn').onclick = () => {
-            editDiv.remove();
-          };
+          editDiv.querySelector('.cancel-edit-btn').onclick = () => editDiv.remove();
         };
       });
       commentsList.querySelectorAll('.delete-comment-btn').forEach(btn => {
         btn.onclick = async () => {
           const cid = btn.getAttribute('data-cid');
-          // You need to import deleteComment from comments.js if not already
-          const { deleteComment } = await import('../comments.js');
           await deleteComment(cid);
-          renderViewPoem(dom, poemId); // Refresh
+          comments = comments.filter(c => c.id !== cid);
+          renderCommentsInPlace();
         };
       });
     }
+
+    function renderCommentsInPlace() {
+      if (commentsList) {
+        commentsList.innerHTML = comments.length === 0
+          ? '<li style="font-size: 0.85rem; color: var(--text-muted); padding: 0.5rem 0; font-style: italic;">No comments yet. Be the first to share your thoughts!</li>'
+          : comments.map(c => renderCommentItem(c, poem.user_id, currentUser)).join('');
+        bindCommentActions();
+      }
+      const commentCountSpan = toggleCommentsBtn?.querySelector('span');
+      if (commentCountSpan) commentCountSpan.textContent = comments.length;
+    }
+
+    if (commentForm) {
+      commentForm.onsubmit = async (e) => {
+        e.preventDefault();
+        if (!currentUser) {
+          utils.showModal(dom, 'Login to comment on poems!');
+          return;
+        }
+        const text = commentInput.value.trim();
+        if (!text) return;
+        try {
+          const addedComment = await addComment({ poem_id: poemId, user_id: currentUser.id, comment_text: text, poem_author_id: poem.user_id });
+          if (!addedComment) return;
+          commentInput.value = '';
+          comments = [...comments, addedComment];
+          renderCommentsInPlace();
+        } catch (err) {
+          utils.showModal(dom, 'Failed to add comment: ' + (err.message || err));
+        }
+      };
+    }
+    bindCommentActions();
   } catch (err) {
     // A missing poem is a 404, not a generic error — keep it out of the index
     // and give the reader (and the crawler) somewhere to go next.

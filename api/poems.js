@@ -3,7 +3,7 @@
 // crawlers a link path to content the SPA otherwise only renders via JavaScript.
 
 import { SITE_NAME, absoluteUrl, escapeAttr, poemPath } from '../shared/site.js';
-import { countPoems, listPoems } from './_lib/db.js';
+import { listPoemsWithCount } from './_lib/db.js';
 import {
   breadcrumbSchema,
   buildHead,
@@ -23,10 +23,7 @@ export default async function handler(req, res) {
   let poems = [];
   let total = 0;
   try {
-    [poems, total] = await Promise.all([
-      listPoems({ limit: PER_PAGE, offset: (page - 1) * PER_PAGE }),
-      countPoems(),
-    ]);
+    ({ poems, total } = await listPoemsWithCount({ limit: PER_PAGE, offset: (page - 1) * PER_PAGE }));
   } catch (err) {
     console.error('[api/poems] listing failed', err);
   }

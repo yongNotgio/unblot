@@ -20,7 +20,7 @@ export async function createNotification({ user_id, actor_id, type, poem_id, com
     }
   }
 
-  if (!recipientId) return null;
+  if (!recipientId || recipientId === actor_id) return null;
 
   const row = { user_id: recipientId, actor_id, type, poem_id };
   if (comment_id) row.comment_id = comment_id;
@@ -134,6 +134,8 @@ export async function deleteNotification({ actor_id, poem_id, type }) {
   if (error) console.error('deleteNotification error:', error);
 }
 
+let _cachedUnreadCount = 0;
+
 /**
  * Update all notification badge indicators across the app.
  * - Sidebar badge (#nav-notif-badge)
@@ -141,13 +143,14 @@ export async function deleteNotification({ actor_id, poem_id, type }) {
  * - Mobile topbar dot (#mobile-notif-dot)
  */
 export function updateNotifBadges(count) {
+  _cachedUnreadCount = Math.max(0, Number(count) || 0);
   const sidebarBadge = document.getElementById('nav-notif-badge');
   const desktopDot = document.getElementById('topbar-notif-dot');
   const mobileDot = document.getElementById('mobile-notif-dot');
 
   if (sidebarBadge) {
-    if (count > 0) {
-      sidebarBadge.textContent = count > 99 ? '99+' : String(count);
+    if (_cachedUnreadCount > 0) {
+      sidebarBadge.textContent = _cachedUnreadCount > 99 ? '99+' : String(_cachedUnreadCount);
       sidebarBadge.style.display = 'inline-block';
     } else {
       sidebarBadge.style.display = 'none';
@@ -155,12 +158,16 @@ export function updateNotifBadges(count) {
   }
 
   if (desktopDot) {
-    desktopDot.style.display = count > 0 ? 'block' : 'none';
+    desktopDot.style.display = _cachedUnreadCount > 0 ? 'block' : 'none';
   }
 
   if (mobileDot) {
-    mobileDot.style.display = count > 0 ? 'block' : 'none';
+    mobileDot.style.display = _cachedUnreadCount > 0 ? 'block' : 'none';
   }
+}
+
+export function decrementUnreadBadge() {
+  updateNotifBadges(_cachedUnreadCount - 1);
 }
 
 /**
@@ -196,11 +203,9 @@ export async function initNotifications(userId) {
   const count = await fetchUnreadCount(userId);
   updateNotifBadges(count);
 
-  // Subscribe to realtime updates
-  const channel = subscribeToNotifications(userId, async () => {
-    // On new notification, re-fetch count
-    const newCount = await fetchUnreadCount(userId);
-    updateNotifBadges(newCount);
+  // Subscribe to realtime updates (increment badge locally — 0 extra DB queries per event)
+  const channel = subscribeToNotifications(userId, () => {
+    updateNotifBadges(_cachedUnreadCount + 1);
   });
 
   // Return cleanup function

@@ -6,7 +6,7 @@ import {
   fetchNotifications,
   markAsRead,
   markAllAsRead,
-  fetchUnreadCount,
+  decrementUnreadBadge,
   updateNotifBadges,
 } from '../notifications.js';
 import { getAvatarColor, getCommenterAlias } from '../comments.js';
@@ -145,9 +145,8 @@ export async function renderNotifications(dom) {
         item.classList.remove('notif-unread');
         const dot = item.querySelector('.notif-dot');
         if (dot) dot.remove();
-        // Update badges
-        const count = await fetchUnreadCount(currentUser.id);
-        updateNotifBadges(count);
+        // Update badges locally without an extra count query
+        decrementUnreadBadge();
       } catch (err) {
         console.error('Mark read error:', err);
       }

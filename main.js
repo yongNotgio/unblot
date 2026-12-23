@@ -86,16 +86,24 @@ if (dom.topbarNotifBtn) dom.topbarNotifBtn.onclick = (e) => { e.preventDefault()
 
 // --- NOTIFICATIONS REALTIME & BADGES ---
 let notifCleanup = null;
+let activeNotifUserId = null;
 
 async function setupNotifications(user) {
+  const nextUserId = user?.id || null;
+  // Avoid duplicate unread-count queries and Realtime subscriptions when auth events fire on boot
+  if (nextUserId === activeNotifUserId) return;
+
   if (notifCleanup) {
     notifCleanup();
     notifCleanup = null;
   }
-  if (user && user.id) {
+  activeNotifUserId = nextUserId;
+
+  if (nextUserId) {
     try {
-      notifCleanup = await initNotifications(user.id);
+      notifCleanup = await initNotifications(nextUserId);
     } catch (e) {
+      activeNotifUserId = null;
       console.warn('Notifications init failed:', e);
     }
   } else {

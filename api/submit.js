@@ -20,7 +20,7 @@ import {
   organizationSchema,
   websiteSchema,
 } from './_lib/head.js';
-import { getTopEngagedPoem } from './_lib/db.js';
+import { getMostViewedPoem } from './_lib/db.js';
 import { renderShell, sendHtml } from './_lib/shell.js';
 
 export default async function handler(req, res) {
@@ -84,9 +84,9 @@ export default async function handler(req, res) {
 
   let topPoem = null;
   try {
-    topPoem = await getTopEngagedPoem();
+    topPoem = await getMostViewedPoem();
   } catch (err) {
-    console.error('[api/submit] getTopEngagedPoem error:', err);
+    console.error('[api/submit] getMostViewedPoem error:', err);
   }
 
   sendHtml(res, renderShell({ head, body: submissionsBodyHtml(topPoem) }));
