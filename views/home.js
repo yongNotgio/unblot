@@ -15,9 +15,11 @@ import { supabase } from '../utils/supabase.js';
 import { utils } from '../utils.js';
 import { poemPath } from '../shared/site.js';
 
-// Cache hero stats + daily prompt for 5 minutes so revisiting /feed costs 0 extra queries
+// Cache hero stats + daily prompt for 5 minutes (memory + sessionStorage)
+// so revisiting or refreshing /feed costs 0 extra Supabase queries
 let _heroMetaCache = null;
 const HERO_META_TTL_MS = 5 * 60 * 1000;
+const HERO_META_STORAGE_KEY = 'unblot_hero_meta_v2';
 
 // Color palette for avatars
 const AVATAR_COLORS = ['#8b5cf6','#ec4899','#f59e0b','#22c55e','#3b82f6','#ef4444','#14b8a6','#f97316'];
@@ -63,23 +65,69 @@ async function getDailyPromptFromDB() {
   }
 }
 
+async function fetchAllPoemViewsAndAuthors() {
+  let totalViews = 0;
+  const authors = new Set();
+  const PAGE_SIZE = 1000;
+  let offset = 0;
+
+  while (true) {
+    const { data, error } = await Promise.resolve(
+      supabase
+        .from('poems')
+        .select('views_count,user_id')
+        .order('id', { ascending: true })
+        .range(offset, offset + PAGE_SIZE - 1)
+    ).catch(() => ({ data: [], error: true }));
+
+    if (error || !Array.isArray(data) || data.length === 0) break;
+    for (const row of data) {
+      totalViews += Number(row.views_count) || 0;
+      if (row.user_id) authors.add(row.user_id);
+    }
+    offset += data.length;
+    if (data.length < PAGE_SIZE) break;
+  }
+
+  return { totalViews, uniqueAuthors: authors.size };
+}
+
 async function getHeroMetadata() {
   if (_heroMetaCache && (Date.now() - _heroMetaCache.fetchedAt) < HERO_META_TTL_MS) {
     return _heroMetaCache.data;
   }
 
-  const [likesRes, viewsRes, dbPrompt] = await Promise.all([
+  try {
+    const raw = sessionStorage.getItem(HERO_META_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.data && (Date.now() - parsed.fetchedAt) < HERO_META_TTL_MS) {
+        _heroMetaCache = parsed;
+        return parsed.data;
+      }
+    }
+  } catch (e) {}
+
+  const [likesRes, commentsRes, usersRes, poemAgg, dbPrompt] = await Promise.all([
     Promise.resolve(supabase.from('likes').select('*', { count: 'exact', head: true })).catch(() => ({ count: 0 })),
-    Promise.resolve(supabase.from('poems').select('views_count')).catch(() => ({ data: [] })),
+    Promise.resolve(supabase.from('comments').select('*', { count: 'exact', head: true })).catch(() => ({ count: 0 })),
+    Promise.resolve(supabase.rpc('get_all_users', {}, { count: 'exact', head: true })).catch(() => ({ count: 0 })),
+    fetchAllPoemViewsAndAuthors(),
     getDailyPromptFromDB(),
   ]);
 
   const totalLikes = !likesRes?.error && typeof likesRes?.count === 'number' ? likesRes.count : 0;
-  const totalViews = (viewsRes?.data || []).reduce((sum, r) => sum + (r.views_count || 0), 0);
+  const totalComments = !commentsRes?.error && typeof commentsRes?.count === 'number' ? commentsRes.count : 0;
+  const registeredUsers = !usersRes?.error && typeof usersRes?.count === 'number' ? usersRes.count : 0;
+  const totalUsers = registeredUsers || poemAgg.uniqueAuthors;
+  const totalViews = poemAgg.totalViews;
   const prompt = dbPrompt || getFallbackPrompt();
 
-  const data = { totalLikes, totalViews, prompt };
+  const data = { totalUsers, totalLikes, totalComments, totalViews, prompt };
   _heroMetaCache = { fetchedAt: Date.now(), data };
+  try {
+    sessionStorage.setItem(HERO_META_STORAGE_KEY, JSON.stringify(_heroMetaCache));
+  } catch (e) {}
   return data;
 }
 
@@ -96,7 +144,7 @@ export async function renderHome(dom, page = 1) {
       getHeroMetadata(),
     ]);
     const { data: poems, total: totalCount, hasNextPage } = result;
-    const { totalLikes, totalViews, prompt } = heroMeta;
+    const { totalUsers, totalLikes, totalComments, totalViews, prompt } = heroMeta;
 
     // Track infinite-scroll state
     let currentPage = 1;
@@ -106,11 +154,19 @@ export async function renderHome(dom, page = 1) {
 
     const totalPoems = totalCount || poems.length;
 
+    const statsParts = [
+      totalUsers > 0 ? `${totalUsers.toLocaleString()} Poets` : null,
+      `${totalPoems.toLocaleString()} Works`,
+      `${totalLikes.toLocaleString()} Likes`,
+      `${totalComments.toLocaleString()} Comments`,
+      `${totalViews.toLocaleString()} Views`,
+    ].filter(Boolean);
+
     // === BUILD HERO ===
     let heroHtml = '';
     heroHtml = `
       <section class="hero-section animate-fade-in">
-        <div class="stats-line">${totalPoems} Works &bull; ${totalLikes.toLocaleString()} Likes &bull; ${totalViews.toLocaleString()} Views</div>
+        <div class="stats-line">${statsParts.join(' &bull; ')}</div>
         <h1 class="hero-title">Ready to inspire today?</h1>
         <div class="hero-actions">
           <a class="hero-btn-primary" href="/${currentUser ? 'add-poem' : 'register'}">

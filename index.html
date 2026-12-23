@@ -1705,8 +1705,100 @@
 
     /* === COFFEE MODAL === */
     #coffee-modal-bg { backdrop-filter: blur(4px); transition: opacity 0.2s ease; }
-    #coffee-modal { animation: pageEnter 0.2s ease-out; background: var(--paper); }
-    #coffee-modal-close:hover { color: var(--rust) !important; }
+    #coffee-modal {
+      animation: pageEnter 0.2s ease-out;
+      background: var(--paper);
+      border: 3px solid var(--ink);
+      box-shadow: var(--shadow-lg);
+      overflow: hidden;
+    }
+    #coffee-modal::before {
+      content: '';
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      height: 5px;
+      background: #dc2626;
+    }
+    #coffee-modal-close:hover { color: #dc2626 !important; }
+    .coffee-urgent-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 4px 10px;
+      margin-bottom: 14px;
+      font-family: var(--font-mono);
+      font-size: 0.62rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: #b91c1c;
+      background: rgba(220, 38, 38, 0.1);
+      border: 1.5px solid #dc2626;
+    }
+    .coffee-urgent-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #dc2626;
+      animation: coffeePulse 1.6s ease-in-out infinite;
+    }
+    @keyframes coffeePulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.35; transform: scale(0.8); }
+    }
+    .coffee-closing-callout {
+      margin: 14px 0;
+      padding: 11px 14px;
+      text-align: left;
+      background: rgba(220, 38, 38, 0.09);
+      border: 1.5px solid rgba(220, 38, 38, 0.35);
+      border-left: 4px solid #dc2626;
+      font-family: var(--font-serif);
+      font-size: 0.95rem;
+      line-height: 1.5;
+      color: var(--ink);
+    }
+    .coffee-closing-highlight {
+      color: #b91c1c;
+      font-weight: 700;
+      background: rgba(220, 38, 38, 0.14);
+      padding: 1px 4px;
+    }
+    #coffee-modal-btn {
+      background: #c4430a !important;
+      color: #f0ebe0 !important;
+      border: 2px solid var(--ink) !important;
+      box-shadow: 4px 4px 0 var(--ink);
+      font-family: var(--font-mono);
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      transition: transform 0.1s ease, box-shadow 0.1s ease, background 0.1s ease;
+    }
+    #coffee-modal-btn:hover {
+      background: #dc2626 !important;
+      transform: translate(2px, 2px);
+      box-shadow: 2px 2px 0 var(--ink);
+    }
+    #coffee-modal-btn:active {
+      transform: translate(4px, 4px);
+      box-shadow: 0 0 0 var(--ink);
+    }
+    [data-theme="dark"] .coffee-urgent-pill {
+      color: #fca5a5;
+      background: rgba(239, 68, 68, 0.16);
+      border-color: #ef4444;
+    }
+    [data-theme="dark"] .coffee-urgent-dot { background: #ef4444; }
+    [data-theme="dark"] .coffee-closing-callout {
+      background: rgba(239, 68, 68, 0.14);
+      border-color: rgba(239, 68, 68, 0.4);
+      border-left-color: #ef4444;
+    }
+    [data-theme="dark"] .coffee-closing-highlight {
+      color: #fca5a5;
+      background: rgba(239, 68, 68, 0.24);
+    }
 
     /* === POEM POPUP === */
     .poem-popup-overlay {
@@ -2976,31 +3068,34 @@
   </div>
 
   <!-- Coffee Support Modal -->
-  <div id="coffee-modal-bg" class="fixed inset-0 flex items-center justify-center hidden" style="background: rgba(15, 14, 11, 0.7); z-index: 50000; padding: 16px;">
-    <div id="coffee-modal" class="cozy-card" style="max-width: 90vw; width: 420px; text-align: center; position: relative;">
-      <button id="coffee-modal-close" style="position: absolute; top: 14px; right: 14px; background: none; border: none; color: var(--text-muted); cursor: none; padding: 4px; display: flex; align-items: center; justify-content: center; border-radius: 4px; transition: color 0.1s ease;" aria-label="Close modal">
+  <div id="coffee-modal-bg" class="fixed inset-0 flex items-center justify-center hidden" style="background: rgba(15, 14, 11, 0.72); z-index: 50000; padding: 16px;">
+    <div id="coffee-modal" class="cozy-card" style="max-width: 92vw; width: 440px; text-align: center; position: relative; padding-top: 28px;">
+      <button id="coffee-modal-close" style="position: absolute; top: 16px; right: 14px; background: none; border: none; color: var(--text-muted); cursor: none; padding: 4px; display: flex; align-items: center; justify-content: center; border-radius: 4px; transition: color 0.1s ease;" aria-label="Close modal">
         <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
       </button>
 
-      <div style="display: inline-flex; align-items: center; justify-content: center; width: 56px; height: 56px; border-radius: 50%; background: var(--cream); border: 2px solid var(--ink); color: var(--rust); margin-bottom: 16px;">
-        <svg width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-          <path d="M18 8h1a4 4 0 0 1 0 8h-1"></path>
-          <path d="M2 8h16v9a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V8z"></path>
-          <line x1="6" y1="1" x2="6" y2="4"></line>
-          <line x1="10" y1="1" x2="10" y2="4"></line>
-          <line x1="14" y1="1" x2="14" y2="4"></line>
-        </svg>
+      <div class="coffee-urgent-pill">
+        <span class="coffee-urgent-dot" aria-hidden="true"></span>
+        Domain Expires January 2027
       </div>
 
-      <h3 style="font-family: var(--font-serif); font-size: 1.5rem; font-weight: 700; color: var(--ink); margin-bottom: 10px; letter-spacing: -0.01em;">Keep This Corner Alive</h3>
+      <h3 style="font-family: var(--font-serif); font-size: 1.65rem; font-weight: 900; color: var(--ink); margin-bottom: 10px; letter-spacing: -0.02em; line-height: 1.15;">Keep This Corner Alive</h3>
 
-      <p style="font-family: var(--font-serif); font-size: 1rem; color: var(--text-secondary); line-height: 1.6; margin-bottom: 22px;">
-        Unblot has no ads, no paywalls, and no sponsors&mdash;just an open home for honest, anonymous poetry. Our domain expires in January 2027, and if we aren&rsquo;t able to renew it, the site will have to close. If even a small fraction of readers chipped in the price of one coffee, hosting and domain costs for the entire year would be covered.
+      <p style="font-family: var(--font-serif); font-size: 0.96rem; color: var(--text-secondary); line-height: 1.55; margin-bottom: 0;">
+        Unblot has no ads, no paywalls, and no sponsors&mdash;just an open home for honest, anonymous poetry.
+      </p>
+
+      <div class="coffee-closing-callout">
+        Our domain expires in <strong>January 2027</strong>, and if we aren&rsquo;t able to renew it, <span class="coffee-closing-highlight">the site will have to close.</span>
+      </div>
+
+      <p style="font-family: var(--font-serif); font-size: 0.94rem; color: var(--text-secondary); line-height: 1.55; margin-bottom: 20px;">
+        If even a small fraction of readers chipped in the price of one coffee, hosting and domain costs for the entire year would be covered.
       </p>
 
       <div style="display: flex; flex-direction: column; gap: 10px;">
-        <a id="coffee-modal-btn" href="https://buymeacoffee.com/unblot" target="_blank" rel="noopener noreferrer" class="action-btn action-btn-primary" style="justify-content: center; text-decoration: none; padding: 12px 20px; font-size: 0.76rem; border: 2px solid var(--ink); cursor: none;">
-          <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" style="margin-right: 6px;">
+        <a id="coffee-modal-btn" href="https://buymeacoffee.com/unblot" target="_blank" rel="noopener noreferrer" class="action-btn action-btn-primary" style="justify-content: center; text-decoration: none; padding: 13px 20px; font-size: 0.78rem; cursor: none;">
+          <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" style="margin-right: 7px;">
             <path d="M18 8h1a4 4 0 0 1 0 8h-1"></path>
             <path d="M2 8h16v9a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V8z"></path>
             <line x1="6" y1="1" x2="6" y2="4"></line>
