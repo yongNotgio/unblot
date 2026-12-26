@@ -27,7 +27,11 @@ const ITEMS_PER_PAGE = 15;
 const SUPABASE_PAGE_SIZE = 1000;   // Default PostgREST max_rows (auto-adapts if lower)
 const EMAIL_RPC_BATCH_SIZE = 200;  // Safe batch size for get_user_emails RPC
 const MAX_OR_FILTER_IDS = 40;      // Keeps PostgREST GET URL well below URI length limits
-const CACHE_TTL_MS = 2 * 60 * 1000; // 2-minute in-memory dashboard cache
+
+const PERSIST_DB_NAME = 'unblot_admin_cache';
+const PERSIST_STORE_NAME = 'snapshots';
+const PERSIST_SCHEMA_VERSION = 1;
+const PERSIST_LS_PREFIX = 'unblot_admin_snapshot_v1_';
 
 const MAX_CONCURRENT_REQUESTS = 2; // Prevents burst spikes against Supabase rate limits
 const BASE_REQUEST_GAP_MS = 80;    // Minimum gap between starting queued requests
@@ -42,17 +46,20 @@ const COMMENT_TABLE_COLS = 'id,poem_id,user_id,comment_text,created_at';
 const LIKE_COLS = 'id,poem_id,user_id,created_at';
 const PROMPT_COLS = 'id,title,description,active_date,is_active';
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 // ─── Persistent View & Cache State ───────────────────────────
 
-let poemMap = {};      // poem_id -> { id, title, user_id, views_count, ... }
-let userEmailMap = {}; // user_id -> email string
+let poemMap = {};             // poem_id -> { id, title, user_id, views_count, ... }
+let userEmailMap = {};        // user_id -> email string
+let missingAuthUserIds = new Set(); // UUIDs confirmed absent from auth.users (reset on Refresh)
 
 let _activeTab = 'overview';
 let _searchFilters = { poems: '', comments: '', likes: '', users: '' };
 let _currentPages = { poems: 1, comments: 1, likes: 1, users: 1 };
 let _poemsUserFilter = '';
 
-let _dashboardCache = null; // { fetchedAt, state }
+let _dashboardCache = null; // { userId, fetchedAt, state }
 let _pageCache = {
   poems: new Map(),
   comments: new Map(),
@@ -66,6 +73,142 @@ const _rpcSupport = {
   getAllUsers: null,
   getUserEmails: null,
 };
+
+function resetRpcSupport() {
+  _rpcSupport.dashboardSummary = null;
+  _rpcSupport.userStats = null;
+  _rpcSupport.getAllUsers = null;
+  _rpcSupport.getUserEmails = null;
+}
+
+// ─── Local Snapshot Persistence (IndexedDB + localStorage fallback) ──
+
+function getSnapshotKey(userId = currentUser?.id) {
+  return userId ? `v${PERSIST_SCHEMA_VERSION}:${userId}` : null;
+}
+
+function openSnapshotDb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB unavailable'));
+      return;
+    }
+    const req = indexedDB.open(PERSIST_DB_NAME, PERSIST_SCHEMA_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(PERSIST_STORE_NAME)) {
+        db.createObjectStore(PERSIST_STORE_NAME);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('IndexedDB open failed'));
+  });
+}
+
+async function readPersistedSnapshot(userId = currentUser?.id) {
+  const key = getSnapshotKey(userId);
+  if (!key) return null;
+
+  try {
+    const db = await openSnapshotDb();
+    const record = await new Promise((resolve, reject) => {
+      const tx = db.transaction(PERSIST_STORE_NAME, 'readonly');
+      const req = tx.objectStore(PERSIST_STORE_NAME).get(key);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    if (record && record.version === PERSIST_SCHEMA_VERSION && record.userId === userId) {
+      return record;
+    }
+  } catch {
+    // Fall through to localStorage fallback
+  }
+
+  try {
+    const raw = localStorage.getItem(PERSIST_LS_PREFIX + key);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.version === PERSIST_SCHEMA_VERSION && parsed.userId === userId) {
+        return parsed;
+      }
+    }
+  } catch {
+    // Ignore storage read failures
+  }
+
+  return null;
+}
+
+async function savePersistedSnapshot(state, userId = currentUser?.id) {
+  const key = getSnapshotKey(userId);
+  if (!key || !state) return;
+
+  const snapshot = {
+    version: PERSIST_SCHEMA_VERSION,
+    userId,
+    savedAt: Date.now(),
+    lastFullSyncAt: state.lastFullSyncAt || Date.now(),
+    lastDeltaSyncAt: state.lastDeltaSyncAt || Date.now(),
+    mode: state.mode,
+    stats: state.stats,
+    overview: state.overview,
+    summaryPoems: state.summaryPoems,
+    summaryComments: state.summaryComments,
+    summaryLikes: state.summaryLikes,
+    recentComments: state.recentComments,
+    prompts: state.prompts,
+    registeredUsers: state.registeredUsers,
+    userRows: state.userRows,
+    poemMap,
+    userEmailMap,
+    missingAuthUserIds: [...missingAuthUserIds],
+  };
+
+  try {
+    const db = await openSnapshotDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(PERSIST_STORE_NAME, 'readwrite');
+      tx.objectStore(PERSIST_STORE_NAME).put(snapshot, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+    return;
+  } catch {
+    // Fall through to localStorage fallback
+  }
+
+  try {
+    localStorage.setItem(PERSIST_LS_PREFIX + key, JSON.stringify(snapshot));
+  } catch {
+    // Ignore quota errors if fallback storage is full
+  }
+}
+
+async function clearPersistedSnapshot(userId = currentUser?.id) {
+  const key = getSnapshotKey(userId);
+  if (!key) return;
+
+  try {
+    const db = await openSnapshotDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(PERSIST_STORE_NAME, 'readwrite');
+      tx.objectStore(PERSIST_STORE_NAME).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // Ignore
+  }
+
+  try {
+    localStorage.removeItem(PERSIST_LS_PREFIX + key);
+  } catch {
+    // Ignore
+  }
+}
 
 // Generation counters prevent stale in-flight requests from updating the DOM or burning quota
 let _loadGeneration = 0;
@@ -226,12 +369,14 @@ async function fetchAllRows(table, columns, {
   isCancelled = null,
   onProgress = null,
   onRetry = null,
+  onIncomplete = null,
 } = {}) {
   const rows = [];
   const seenIds = new Set();
   let offset = 0;
   let totalCount = null;
   let pageSize = SUPABASE_PAGE_SIZE;
+  let emptyRetries = 0;
 
   while (true) {
     const isFirstPage = offset === 0;
@@ -270,7 +415,19 @@ async function fetchAllRows(table, columns, {
     offset += batch.length;
     if (onProgress) onProgress(rows.length, totalCount);
 
-    if (batch.length === 0) break;
+    if (batch.length === 0) {
+      if (totalCount !== null && offset < totalCount) {
+        if (emptyRetries < 1) {
+          emptyRetries++;
+          await sleep(300);
+          continue;
+        }
+        if (onIncomplete) onIncomplete({ loaded: rows.length, expected: totalCount });
+      }
+      break;
+    }
+    emptyRetries = 0;
+
     if (totalCount !== null) {
       if (offset >= totalCount) break;
       // If PostgREST returned fewer rows than requested while more remain,
@@ -296,12 +453,14 @@ async function fetchAllRpcRows(fnName, params = {}, {
   isCancelled = null,
   onProgress = null,
   onRetry = null,
+  onIncomplete = null,
 } = {}) {
   const rows = [];
   const seenIds = new Set();
   let offset = 0;
   let totalCount = null;
   let pageSize = SUPABASE_PAGE_SIZE;
+  let emptyRetries = 0;
 
   while (true) {
     const isFirstPage = offset === 0;
@@ -335,7 +494,19 @@ async function fetchAllRpcRows(fnName, params = {}, {
     offset += batch.length;
     if (onProgress) onProgress(rows.length, totalCount);
 
-    if (batch.length === 0) break;
+    if (batch.length === 0) {
+      if (totalCount !== null && offset < totalCount) {
+        if (emptyRetries < 1) {
+          emptyRetries++;
+          await sleep(300);
+          continue;
+        }
+        if (onIncomplete) onIncomplete({ loaded: rows.length, expected: totalCount });
+      }
+      break;
+    }
+    emptyRetries = 0;
+
     if (totalCount !== null) {
       if (offset >= totalCount) break;
       if (batch.length < pageSize) {
@@ -354,14 +525,29 @@ async function fetchAllRpcRows(fnName, params = {}, {
 /**
  * Fetch user emails via RPC in safe chunks so large user sets never exceed
  * payload limits or the 1,000-row PostgREST response cap.
+ * - Filters to valid UUIDs so a malformed ID cannot fail an entire batch
+ * - Bisects and continues past any failing batch instead of aborting early
+ * - Tracks UUIDs confirmed absent from auth.users to avoid redundant re-queries
  */
-async function fetchUserEmails(userIds, { generation = null, isCancelled = null, onRetry = null } = {}) {
-  const uniqueMissing = [...new Set(userIds.filter(id => id && userEmailMap[id] === undefined))];
+async function fetchUserEmails(userIds, { generation = null, isCancelled = null, onRetry = null, onWarning = null } = {}) {
+  const uniqueMissing = [
+    ...new Set(
+      (userIds || []).filter(
+        id =>
+          typeof id === 'string' &&
+          UUID_REGEX.test(id) &&
+          userEmailMap[id] === undefined &&
+          !missingAuthUserIds.has(id)
+      )
+    ),
+  ];
   if (!uniqueMissing.length || _rpcSupport.getUserEmails === false) return {};
 
   const map = {};
-  for (let i = 0; i < uniqueMissing.length; i += EMAIL_RPC_BATCH_SIZE) {
-    const chunk = uniqueMissing.slice(i, i + EMAIL_RPC_BATCH_SIZE);
+  let failedCount = 0;
+
+  async function processChunk(chunk) {
+    if (!chunk.length || _rpcSupport.getUserEmails === false) return;
     try {
       const { data, error } = await executeQuery(
         () => supabase.rpc('get_user_emails', { user_ids: chunk }),
@@ -371,23 +557,50 @@ async function fetchUserEmails(userIds, { generation = null, isCancelled = null,
         if (isMissingRpcError(error)) {
           _rpcSupport.getUserEmails = false;
           console.warn('[Admin] get_user_emails RPC not available. User emails will not be shown. See admin.js for setup SQL.');
-          return map;
+          return;
         }
         throw error;
       }
       _rpcSupport.getUserEmails = true;
+      const foundIds = new Set();
       (data || []).forEach(row => {
         if (row && row.id) {
+          foundIds.add(row.id);
           map[row.id] = row.email || '';
           userEmailMap[row.id] = row.email || '';
+          missingAuthUserIds.delete(row.id);
         }
       });
+      // Mark UUIDs not returned by a successful auth.users lookup as absent so
+      // pagination doesn't repeatedly re-query deleted accounts (cleared on Refresh)
+      for (const id of chunk) {
+        if (!foundIds.has(id)) {
+          missingAuthUserIds.add(id);
+        }
+      }
     } catch (e) {
       if (isAbortedError(e)) throw e;
-      console.warn('[Admin] Failed to fetch user email batch:', e.message || e);
-      return map;
+      if (chunk.length > 1) {
+        // Isolate any problematic ID or oversized batch by splitting in half
+        const mid = Math.ceil(chunk.length / 2);
+        await processChunk(chunk.slice(0, mid));
+        await processChunk(chunk.slice(mid));
+        return;
+      }
+      failedCount++;
+      console.warn('[Admin] Failed to fetch user email for ID:', chunk[0], e.message || e);
     }
   }
+
+  for (let i = 0; i < uniqueMissing.length; i += EMAIL_RPC_BATCH_SIZE) {
+    if (_rpcSupport.getUserEmails === false) break;
+    await processChunk(uniqueMissing.slice(i, i + EMAIL_RPC_BATCH_SIZE));
+  }
+
+  if (failedCount > 0 && onWarning) {
+    onWarning(`Could not load emails for ${failedCount} user${failedCount === 1 ? '' : 's'} — click Refresh to retry.`);
+  }
+
   return map;
 }
 
@@ -395,7 +608,7 @@ async function fetchUserEmails(userIds, { generation = null, isCancelled = null,
  * Fetch ALL registered users (id + email) via paginated RPC.
  * Falls back gracefully if the function doesn't exist.
  */
-async function fetchRegisteredUsers({ generation = null, isCancelled = null, onProgress = null, onRetry = null } = {}) {
+async function fetchRegisteredUsers({ generation = null, isCancelled = null, onProgress = null, onRetry = null, onWarning = null } = {}) {
   if (_rpcSupport.getAllUsers === false) return [];
   try {
     const rows = await fetchAllRpcRows('get_all_users', {}, {
@@ -404,6 +617,11 @@ async function fetchRegisteredUsers({ generation = null, isCancelled = null, onP
       isCancelled,
       onProgress,
       onRetry,
+      onIncomplete: ({ loaded, expected }) => {
+        if (onWarning) {
+          onWarning(`Loaded ${loaded.toLocaleString()} of ${expected.toLocaleString()} registered users — click Refresh to retry.`);
+        }
+      },
     });
     if (rows === null) {
       _rpcSupport.getAllUsers = false;
@@ -415,6 +633,9 @@ async function fetchRegisteredUsers({ generation = null, isCancelled = null, onP
   } catch (e) {
     if (isAbortedError(e)) throw e;
     console.warn('[Admin] get_all_users RPC failed:', e.message || e);
+    if (onWarning) {
+      onWarning('Could not load all registered users — some emails may be missing. Click Refresh to retry.');
+    }
     return [];
   }
 }
@@ -457,14 +678,14 @@ async function tryFetchDashboardSummaryRpc({ generation = null, isCancelled = nu
       throw error;
     }
     if (!data || typeof data !== 'object') {
-      _rpcSupport.dashboardSummary = false;
       return null;
     }
     _rpcSupport.dashboardSummary = true;
     return data;
   } catch (e) {
     if (isAbortedError(e)) throw e;
-    _rpcSupport.dashboardSummary = false;
+    // Leave _rpcSupport.dashboardSummary untouched on transient errors so Refresh can retry
+    console.warn('[Admin] get_admin_dashboard_summary RPC failed, using paginated fallback:', e.message || e);
     return null;
   }
 }
@@ -472,13 +693,18 @@ async function tryFetchDashboardSummaryRpc({ generation = null, isCancelled = nu
 /**
  * Try optional SQL RPC for per-user aggregated activity counts (used in RPC mode).
  */
-async function tryFetchUserStatsRpc({ generation = null, onRetry = null } = {}) {
+async function tryFetchUserStatsRpc({ generation = null, onRetry = null, onWarning = null } = {}) {
   if (_rpcSupport.userStats === false) return null;
   try {
     const rows = await fetchAllRpcRows('get_admin_user_stats', {}, {
       idColumn: 'user_id',
       generation,
       onRetry,
+      onIncomplete: ({ loaded, expected }) => {
+        if (onWarning) {
+          onWarning(`Loaded ${loaded.toLocaleString()} of ${expected.toLocaleString()} user stats rows — click Refresh to retry.`);
+        }
+      },
     });
     if (rows === null) {
       _rpcSupport.userStats = false;
@@ -488,7 +714,8 @@ async function tryFetchUserStatsRpc({ generation = null, onRetry = null } = {}) 
     return rows;
   } catch (e) {
     if (isAbortedError(e)) throw e;
-    _rpcSupport.userStats = false;
+    // Leave _rpcSupport.userStats untouched on transient errors so Refresh can retry
+    console.warn('[Admin] get_admin_user_stats RPC failed, using fallback:', e.message || e);
     return null;
   }
 }
@@ -660,15 +887,397 @@ function invalidatePageCaches(tabs = ['poems', 'comments', 'likes']) {
   }
 }
 
+function getLatestCreatedAt(rows) {
+  let latest = null;
+  let latestMs = -Infinity;
+  for (const row of (rows || [])) {
+    if (!row || !row.created_at) continue;
+    const ms = Date.parse(row.created_at);
+    if (Number.isFinite(ms) && ms > latestMs) {
+      latestMs = ms;
+      latest = row.created_at;
+    }
+  }
+  return latest;
+}
+
+function mergeRowsDesc(existing, incoming) {
+  const byId = new Map();
+  let addedCount = 0;
+  for (const row of (existing || [])) {
+    if (row && row.id !== undefined) byId.set(row.id, row);
+  }
+  for (const row of (incoming || [])) {
+    if (!row || row.id === undefined) continue;
+    if (!byId.has(row.id)) addedCount++;
+    byId.set(row.id, row);
+  }
+  const rows = [...byId.values()].sort((a, b) => {
+    const diff = (Date.parse(b.created_at || 0) || 0) - (Date.parse(a.created_at || 0) || 0);
+    if (diff !== 0) return diff;
+    return String(b.id || '').localeCompare(String(a.id || ''));
+  });
+  return { rows, addedCount };
+}
+
+function hydrateStateFromSnapshot(snapshot) {
+  poemMap = { ...(snapshot.poemMap || {}) };
+  userEmailMap = { ...(snapshot.userEmailMap || {}) };
+  missingAuthUserIds = new Set(Array.isArray(snapshot.missingAuthUserIds) ? snapshot.missingAuthUserIds : []);
+
+  return {
+    mode: snapshot.mode || 'full-summary',
+    warnings: [],
+    lastFullSyncAt: snapshot.lastFullSyncAt || snapshot.savedAt || Date.now(),
+    lastDeltaSyncAt: snapshot.lastDeltaSyncAt || snapshot.savedAt || Date.now(),
+    lastDeltaAdded: 0,
+    stats: { ...(snapshot.stats || {}) },
+    overview: snapshot.overview || null,
+    summaryPoems: Array.isArray(snapshot.summaryPoems) ? snapshot.summaryPoems : null,
+    summaryComments: Array.isArray(snapshot.summaryComments) ? snapshot.summaryComments : null,
+    summaryLikes: Array.isArray(snapshot.summaryLikes) ? snapshot.summaryLikes : null,
+    recentComments: Array.isArray(snapshot.recentComments) ? snapshot.recentComments : [],
+    prompts: Array.isArray(snapshot.prompts) ? snapshot.prompts : [],
+    registeredUsers: Array.isArray(snapshot.registeredUsers) ? snapshot.registeredUsers : [],
+    userRows: Array.isArray(snapshot.userRows) ? snapshot.userRows : null,
+  };
+}
+
+/**
+ * Check if new registered users signed up since our cached snapshot, and fetch
+ * ONLY the newest delta rows (get_all_users is ordered created_at DESC).
+ */
+async function fetchIncrementalRegisteredUsers(existingUsers, { generation, isCancelled, onRetry } = {}) {
+  if (_rpcSupport.getAllUsers === false) return { users: existingUsers, addedCount: 0 };
+  const currentList = Array.isArray(existingUsers) ? existingUsers : [];
+
+  try {
+    const { data, error, count } = await executeQuery(
+      () => supabase.rpc('get_all_users', {}, { count: 'exact' }).range(0, 0),
+      { generation, isCancelled, onRetry }
+    );
+    if (error) {
+      if (isMissingRpcError(error)) {
+        _rpcSupport.getAllUsers = false;
+        return { users: currentList, addedCount: 0 };
+      }
+      throw error;
+    }
+    _rpcSupport.getAllUsers = true;
+
+    const total = typeof count === 'number' ? count : null;
+    if (total === null || total <= currentList.length) {
+      return { users: currentList, addedCount: 0 };
+    }
+
+    const diff = total - currentList.length;
+    const fetched = [];
+    if (diff === 1 && Array.isArray(data) && data.length === 1) {
+      fetched.push(data[0]);
+    } else {
+      let offset = 0;
+      let pageSize = Math.min(diff, SUPABASE_PAGE_SIZE);
+      while (offset < diff) {
+        const to = Math.min(diff - 1, offset + pageSize - 1);
+        const pageRes = await executeQuery(
+          () => supabase.rpc('get_all_users', {}).range(offset, to),
+          { generation, isCancelled, onRetry }
+        );
+        if (pageRes.error) throw pageRes.error;
+        const batch = Array.isArray(pageRes.data) ? pageRes.data : [];
+        if (batch.length === 0) break;
+        fetched.push(...batch);
+        offset += batch.length;
+        if (batch.length < pageSize) pageSize = batch.length;
+      }
+    }
+
+    const byId = new Map(currentList.filter(u => u && u.id).map(u => [u.id, u]));
+    let addedCount = 0;
+    for (const u of fetched) {
+      if (!u || !u.id) continue;
+      if (!byId.has(u.id)) addedCount++;
+      byId.set(u.id, u);
+      userEmailMap[u.id] = u.email || '';
+      missingAuthUserIds.delete(u.id);
+    }
+
+    return { users: [...byId.values()], addedCount };
+  } catch (e) {
+    if (isAbortedError(e)) throw e;
+    console.warn('[Admin] Incremental user check failed:', e.message || e);
+    return { users: currentList, addedCount: 0 };
+  }
+}
+
+/**
+ * Lightweight incremental sync on top of a persisted snapshot:
+ * fetches ONLY rows newer than our cached cursors + any missing user emails.
+ */
+async function syncIncrementalDashboard(state, { generation, isCancelled, setStatus, onRetry }) {
+  const warnings = [];
+  const addWarning = (msg) => {
+    if (msg && !warnings.includes(msg)) warnings.push(msg);
+  };
+
+  setStatus('Checking for new activity…');
+
+  try {
+    if (state.mode === 'rpc') {
+      const rpcSummary = await tryFetchDashboardSummaryRpc({ generation, isCancelled, onRetry });
+      if (!rpcSummary) {
+        state.warnings = ['Showing cached data — click Refresh for a full sync.'];
+        return state;
+      }
+
+      const prevStats = state.stats || {};
+      const nextStats = {
+        totalPoems: Number(rpcSummary.total_poems) || 0,
+        totalComments: Number(rpcSummary.total_comments) || 0,
+        totalLikes: Number(rpcSummary.total_likes) || 0,
+        totalViews: Number(rpcSummary.total_views) || 0,
+        totalUsers: Number(rpcSummary.total_users) || state.registeredUsers.length || 0,
+      };
+
+      const countsChanged =
+        prevStats.totalPoems !== nextStats.totalPoems ||
+        prevStats.totalComments !== nextStats.totalComments ||
+        prevStats.totalLikes !== nextStats.totalLikes ||
+        prevStats.totalUsers !== nextStats.totalUsers;
+
+      const userSyncPromise =
+        nextStats.totalUsers > (state.registeredUsers?.length || 0)
+          ? fetchIncrementalRegisteredUsers(state.registeredUsers, { generation, isCancelled, onRetry })
+          : Promise.resolve({ users: state.registeredUsers || [], addedCount: 0 });
+
+      const recentPromise = countsChanged
+        ? fetchRecentActivityRows({ generation, isCancelled, onRetry })
+        : Promise.resolve(null);
+
+      const [userSync, recent] = await Promise.all([userSyncPromise, recentPromise]);
+      state.registeredUsers = userSync.users;
+      nextStats.totalUsers = state.registeredUsers.length || nextStats.totalUsers;
+
+      for (const list of [rpcSummary.top_viewed, rpcSummary.top_liked, rpcSummary.top_commented, recent?.recentPoems]) {
+        for (const p of (list || [])) {
+          if (p && p.id) poemMap[p.id] = { ...(poemMap[p.id] || {}), ...p };
+        }
+      }
+
+      if (recent) {
+        const neededPoemIds = [
+          ...recent.recentComments.map(c => c.poem_id),
+          ...recent.recentLikes.map(l => l.poem_id),
+        ];
+        const recentUserIds = [
+          ...recent.recentPoems.map(p => p.user_id),
+          ...recent.recentComments.map(c => c.user_id),
+          ...recent.recentLikes.map(l => l.user_id),
+        ];
+        await Promise.all([
+          ensurePoemTitles(neededPoemIds, { generation, isCancelled }),
+          fetchUserEmails(recentUserIds, { generation, isCancelled, onRetry, onWarning: addWarning }),
+        ]);
+
+        state.recentComments = recent.recentComments;
+        state.overview = {
+          topViewed: (rpcSummary.top_viewed || []).map(p => ({ id: p.id, title: p.title, count: Number(p.views_count || p.count) || 0 })),
+          topLiked: (rpcSummary.top_liked || []).map(p => ({ id: p.id, title: p.title, count: Number(p.like_count || p.count) || 0 })),
+          topCommented: (rpcSummary.top_commented || []).map(p => ({ id: p.id, title: p.title, count: Number(p.comment_count || p.count) || 0 })),
+          activities: [
+            ...recent.recentPoems.map(p => ({ id: p.id, poemId: p.id, type: 'poem', title: p.title, user: p.user_id, time: p.created_at })),
+            ...recent.recentComments.map(c => ({
+              id: c.id,
+              poemId: c.poem_id,
+              type: 'comment',
+              title: poemMap[c.poem_id]?.title || 'Unknown poem',
+              user: c.user_id,
+              time: c.created_at,
+              text: c.comment_text,
+            })),
+            ...recent.recentLikes.map(l => ({
+              id: l.id,
+              poemId: l.poem_id,
+              type: 'like',
+              title: poemMap[l.poem_id]?.title || 'Unknown poem',
+              user: l.user_id,
+              time: l.created_at,
+            })),
+          ]
+            .sort((a, b) => new Date(b.time) - new Date(a.time))
+            .slice(0, 12),
+        };
+      } else if (state.overview) {
+        state.overview = {
+          ...state.overview,
+          topViewed: (rpcSummary.top_viewed || []).map(p => ({ id: p.id, title: p.title, count: Number(p.views_count || p.count) || 0 })),
+          topLiked: (rpcSummary.top_liked || []).map(p => ({ id: p.id, title: p.title, count: Number(p.like_count || p.count) || 0 })),
+          topCommented: (rpcSummary.top_commented || []).map(p => ({ id: p.id, title: p.title, count: Number(p.comment_count || p.count) || 0 })),
+        };
+      }
+
+      if (countsChanged) {
+        invalidatePageCaches();
+        state.userRows = null;
+      }
+
+      state.stats = nextStats;
+      state.lastDeltaSyncAt = Date.now();
+      state.warnings = warnings;
+      savePersistedSnapshot(state);
+      return state;
+    }
+
+    // Full-summary mode: fetch ONLY new rows created at/after each cached cursor
+    const poemsCursor = getLatestCreatedAt(state.summaryPoems);
+    const commentsCursor = getLatestCreatedAt(state.summaryComments);
+    const likesCursor = getLatestCreatedAt(state.summaryLikes);
+
+    const [newPoems, newComments, newLikes, userSync] = await Promise.all([
+      fetchAllRows('poems', POEM_SUMMARY_COLS, {
+        orderBy: 'created_at',
+        ascending: false,
+        idColumn: 'id',
+        applyFilter: poemsCursor ? (q) => q.gte('created_at', poemsCursor) : null,
+        generation,
+        isCancelled,
+        onRetry,
+      }),
+      fetchAllRows('comments', COMMENT_SUMMARY_COLS, {
+        orderBy: 'created_at',
+        ascending: false,
+        idColumn: 'id',
+        applyFilter: commentsCursor ? (q) => q.gte('created_at', commentsCursor) : null,
+        generation,
+        isCancelled,
+        onRetry,
+      }),
+      fetchAllRows('likes', LIKE_COLS, {
+        orderBy: 'created_at',
+        ascending: false,
+        idColumn: 'id',
+        applyFilter: likesCursor ? (q) => q.gte('created_at', likesCursor) : null,
+        generation,
+        isCancelled,
+        onRetry,
+      }),
+      fetchIncrementalRegisteredUsers(state.registeredUsers, { generation, isCancelled, onRetry }),
+    ]);
+
+    const poemsMerged = mergeRowsDesc(state.summaryPoems, newPoems);
+    const commentsMerged = mergeRowsDesc(state.summaryComments, newComments);
+    const likesMerged = mergeRowsDesc(state.summaryLikes, newLikes);
+
+    state.summaryPoems = poemsMerged.rows;
+    state.summaryComments = commentsMerged.rows;
+    state.summaryLikes = likesMerged.rows;
+    state.registeredUsers = userSync.users;
+
+    for (const p of newPoems) {
+      if (p && p.id) poemMap[p.id] = { ...(poemMap[p.id] || {}), ...p };
+    }
+
+    // Fetch full comment_text ONLY for newly arrived comments (for Overview recent activity)
+    if (commentsMerged.addedCount > 0) {
+      const existingCommentIds = new Set((state.recentComments || []).map(c => c.id));
+      const newCommentIds = newComments
+        .filter(c => c && c.id && !existingCommentIds.has(c.id))
+        .slice(0, 15)
+        .map(c => c.id);
+      if (newCommentIds.length) {
+        const { data: fullComments } = await executeQuery(
+          () => supabase.from('comments').select(COMMENT_TABLE_COLS).in('id', newCommentIds),
+          { generation, isCancelled, onRetry }
+        );
+        if (Array.isArray(fullComments) && fullComments.length) {
+          state.recentComments = mergeRowsDesc(state.recentComments, fullComments).rows.slice(0, 15);
+        }
+      }
+    }
+
+    // Hydrate emails ONLY for newly seen or previously unmapped user IDs
+    const candidateUserIds = [];
+    for (const p of newPoems) if (p.user_id) candidateUserIds.push(p.user_id);
+    for (const c of newComments) if (c.user_id) candidateUserIds.push(c.user_id);
+    for (const l of newLikes) if (l.user_id) candidateUserIds.push(l.user_id);
+    for (const p of state.summaryPoems) if (p.user_id && userEmailMap[p.user_id] === undefined) candidateUserIds.push(p.user_id);
+    for (const c of state.summaryComments) if (c.user_id && userEmailMap[c.user_id] === undefined) candidateUserIds.push(c.user_id);
+    for (const l of state.summaryLikes) if (l.user_id && userEmailMap[l.user_id] === undefined) candidateUserIds.push(l.user_id);
+
+    if (candidateUserIds.length && _rpcSupport.getUserEmails !== false) {
+      await fetchUserEmails(candidateUserIds, { generation, isCancelled, onRetry, onWarning: addWarning });
+    }
+
+    const activeUserIds = new Set();
+    for (const p of state.summaryPoems) if (p.user_id) activeUserIds.add(p.user_id);
+    for (const c of state.summaryComments) if (c.user_id) activeUserIds.add(c.user_id);
+    for (const l of state.summaryLikes) if (l.user_id) activeUserIds.add(l.user_id);
+
+    const totalViews = state.summaryPoems.reduce((sum, p) => sum + (Number(p.views_count) || 0), 0);
+    const totalAdded = poemsMerged.addedCount + commentsMerged.addedCount + likesMerged.addedCount + userSync.addedCount;
+
+    state.stats = {
+      totalPoems: state.summaryPoems.length,
+      totalComments: state.summaryComments.length,
+      totalLikes: state.summaryLikes.length,
+      totalViews,
+      totalUsers: state.registeredUsers.length || activeUserIds.size,
+    };
+    state.overview = computeOverviewFromSummary(state);
+    state.userRows = computeUserRowsFromSummary(state);
+    state.lastDeltaSyncAt = Date.now();
+    state.lastDeltaAdded = totalAdded;
+    state.warnings = warnings;
+
+    if (poemsMerged.addedCount > 0) invalidatePageCaches(['poems']);
+    if (commentsMerged.addedCount > 0) invalidatePageCaches(['comments']);
+    if (likesMerged.addedCount > 0) invalidatePageCaches(['likes']);
+
+    savePersistedSnapshot(state);
+    return state;
+  } catch (err) {
+    if (isAbortedError(err)) throw err;
+    console.warn('[Admin] Incremental sync failed, using cached snapshot:', err.message || err);
+    state.warnings = ['Showing cached data — could not check for new items. Click Full Refresh to retry.'];
+    return state;
+  }
+}
+
 async function loadDashboardState({ forceRefresh = false, generation, isCancelled = null, setStatus }) {
-  if (!forceRefresh && _dashboardCache && (Date.now() - _dashboardCache.fetchedAt) < CACHE_TTL_MS) {
+  const uid = currentUser?.id;
+
+  // 1) In-memory cache hit within the same tab -> 0 Supabase queries
+  if (!forceRefresh && _dashboardCache && _dashboardCache.userId === uid) {
     return _dashboardCache.state;
   }
 
-  invalidatePageCaches();
-
   const onRetry = (attempt, delayMs) => {
     setStatus(`Supabase rate limit reached — retrying (${attempt}/${MAX_RETRIES}) in ${(delayMs / 1000).toFixed(1)}s…`);
+  };
+
+  // 2) Reloaded/reopened tab with a saved local snapshot -> incremental delta sync only
+  if (!forceRefresh) {
+    const snapshot = await readPersistedSnapshot(uid);
+    if (snapshot) {
+      const hydrated = hydrateStateFromSnapshot(snapshot);
+      const synced = await syncIncrementalDashboard(hydrated, { generation, isCancelled, setStatus, onRetry });
+      _dashboardCache = { userId: uid, fetchedAt: Date.now(), state: synced };
+      return synced;
+    }
+  }
+
+  // 3) Full refresh (button click) or very first load on this browser
+  if (forceRefresh) {
+    _dashboardCache = null;
+    resetRpcSupport();
+    await clearPersistedSnapshot(uid);
+  }
+  missingAuthUserIds.clear();
+  invalidatePageCaches();
+
+  const warnings = [];
+  const addWarning = (msg) => {
+    if (msg && !warnings.includes(msg)) warnings.push(msg);
   };
 
   const progressText = (label, loaded, total) => {
@@ -689,6 +1298,7 @@ async function loadDashboardState({ forceRefresh = false, generation, isCancelle
         isCancelled,
         onProgress: (n, t) => setStatus(progressText('users', n, t)),
         onRetry,
+        onWarning: addWarning,
       }),
       fetchAllPrompts({ generation, isCancelled, onRetry }),
       fetchRecentActivityRows({ generation, isCancelled, onRetry }),
@@ -716,7 +1326,7 @@ async function loadDashboardState({ forceRefresh = false, generation, isCancelle
       ...recent.recentComments.map(c => c.user_id),
       ...recent.recentLikes.map(l => l.user_id),
     ];
-    await fetchUserEmails(recentUserIds, { generation, isCancelled, onRetry });
+    await fetchUserEmails(recentUserIds, { generation, isCancelled, onRetry, onWarning: addWarning });
 
     const activities = [
       ...recent.recentPoems.map(p => ({ id: p.id, poemId: p.id, type: 'poem', title: p.title, user: p.user_id, time: p.created_at })),
@@ -741,8 +1351,13 @@ async function loadDashboardState({ forceRefresh = false, generation, isCancelle
       .sort((a, b) => new Date(b.time) - new Date(a.time))
       .slice(0, 12);
 
+    const now = Date.now();
     const state = {
       mode: 'rpc',
+      warnings,
+      lastFullSyncAt: now,
+      lastDeltaSyncAt: now,
+      lastDeltaAdded: 0,
       stats: {
         totalPoems: Number(rpcSummary.total_poems) || 0,
         totalComments: Number(rpcSummary.total_comments) || 0,
@@ -765,13 +1380,22 @@ async function loadDashboardState({ forceRefresh = false, generation, isCancelle
       userRows: null, // Loaded lazily on Users tab
     };
 
-    _dashboardCache = { fetchedAt: Date.now(), state };
+    if (warnings.length === 0) {
+      _dashboardCache = { userId: uid, fetchedAt: now, state };
+      savePersistedSnapshot(state, uid);
+    } else {
+      _dashboardCache = null;
+    }
     return state;
   }
 
   // Standard path (zero SQL setup required):
   // Fetch ALL rows across Supabase's 1,000-row limit with minimal column projections
   // through the concurrency-limited, rate-limit-safe scheduler.
+  const warnIncomplete = (label) => ({ loaded, expected }) => {
+    addWarning(`Loaded ${loaded.toLocaleString()} of ${expected.toLocaleString()} ${label} — click Full Refresh to retry.`);
+  };
+
   const [summaryPoems, summaryComments, summaryLikes, recentCommentsRes, prompts, registeredUsers] = await Promise.all([
     fetchAllRows('poems', POEM_SUMMARY_COLS, {
       orderBy: 'created_at',
@@ -781,6 +1405,7 @@ async function loadDashboardState({ forceRefresh = false, generation, isCancelle
       isCancelled,
       onProgress: (n, t) => setStatus(progressText('poems', n, t)),
       onRetry,
+      onIncomplete: warnIncomplete('poems'),
     }),
     fetchAllRows('comments', COMMENT_SUMMARY_COLS, {
       orderBy: 'created_at',
@@ -790,6 +1415,7 @@ async function loadDashboardState({ forceRefresh = false, generation, isCancelle
       isCancelled,
       onProgress: (n, t) => setStatus(progressText('comments', n, t)),
       onRetry,
+      onIncomplete: warnIncomplete('comments'),
     }),
     fetchAllRows('likes', LIKE_COLS, {
       orderBy: 'created_at',
@@ -799,6 +1425,7 @@ async function loadDashboardState({ forceRefresh = false, generation, isCancelle
       isCancelled,
       onProgress: (n, t) => setStatus(progressText('likes', n, t)),
       onRetry,
+      onIncomplete: warnIncomplete('likes'),
     }),
     executeQuery(
       () => supabase
@@ -820,6 +1447,7 @@ async function loadDashboardState({ forceRefresh = false, generation, isCancelle
       isCancelled,
       onProgress: (n, t) => setStatus(progressText('users', n, t)),
       onRetry,
+      onWarning: addWarning,
     }),
   ]);
 
@@ -848,13 +1476,18 @@ async function loadDashboardState({ forceRefresh = false, generation, isCancelle
   const missingEmailIds = [...activeUserIds].filter(id => userEmailMap[id] === undefined);
   if (missingEmailIds.length && _rpcSupport.getUserEmails !== false) {
     setStatus(`Loading user emails (${missingEmailIds.length.toLocaleString()})…`);
-    await fetchUserEmails(missingEmailIds, { generation, isCancelled, onRetry });
+    await fetchUserEmails(missingEmailIds, { generation, isCancelled, onRetry, onWarning: addWarning });
   }
 
   const totalViews = summaryPoems.reduce((sum, p) => sum + (Number(p.views_count) || 0), 0);
+  const now = Date.now();
 
   const state = {
     mode: 'full-summary',
+    warnings,
+    lastFullSyncAt: now,
+    lastDeltaSyncAt: now,
+    lastDeltaAdded: 0,
     stats: {
       totalPoems: summaryPoems.length,
       totalComments: summaryComments.length,
@@ -875,7 +1508,12 @@ async function loadDashboardState({ forceRefresh = false, generation, isCancelle
   state.overview = computeOverviewFromSummary(state);
   state.userRows = computeUserRowsFromSummary(state);
 
-  _dashboardCache = { fetchedAt: Date.now(), state };
+  if (warnings.length === 0) {
+    _dashboardCache = { userId: uid, fetchedAt: now, state };
+    savePersistedSnapshot(state, uid);
+  } else {
+    _dashboardCache = null;
+  }
   return state;
 }
 
@@ -1014,6 +1652,8 @@ async function fetchPoemsPage(state, { page = 1, filter = '', userIdFilter = '',
       if (error) throw error;
       const byId = new Map((data || []).map(p => [p.id, p]));
       items = pageIds.map(id => byId.get(id)).filter(Boolean);
+      items.forEach(p => { if (p && p.id) poemMap[p.id] = { ...(poemMap[p.id] || {}), ...p }; });
+      await fetchUserEmails(items.map(p => p.user_id), { generation });
     }
 
     const result = { items, total };
@@ -1151,6 +1791,10 @@ async function fetchCommentsPage(state, { page = 1, filter = '', generation = nu
       if (error) throw error;
       const byId = new Map((data || []).map(c => [c.id, c]));
       items = pageIds.map(id => byId.get(id)).filter(Boolean);
+      await Promise.all([
+        ensurePoemTitles(items.map(c => c.poem_id), { generation }),
+        fetchUserEmails(items.map(c => c.user_id), { generation }),
+      ]);
     }
 
     const result = { items, total };
@@ -1206,7 +1850,7 @@ async function fetchCommentsPage(state, { page = 1, filter = '', generation = nu
 async function fetchLikesPage(state, { page = 1, filter = '', generation = null }) {
   const cleanFilter = (filter || '').trim();
 
-  // In full-summary mode, ALL likes are already in memory -> instant, 0 requests!
+  // In full-summary mode, ALL likes are already in memory -> instant, 0 requests when emails are cached!
   if (state.summaryLikes) {
     let filtered = state.summaryLikes;
     if (cleanFilter) {
@@ -1221,7 +1865,9 @@ async function fetchLikesPage(state, { page = 1, filter = '', generation = null 
     const totalPages = Math.max(1, Math.ceil(total / ITEMS_PER_PAGE));
     const safePage = Math.min(page, totalPages);
     const start = (safePage - 1) * ITEMS_PER_PAGE;
-    return { items: filtered.slice(start, start + ITEMS_PER_PAGE), total, page: safePage };
+    const pageItems = filtered.slice(start, start + ITEMS_PER_PAGE);
+    await fetchUserEmails(pageItems.map(l => l.user_id), { generation });
+    return { items: pageItems, total, page: safePage };
   }
 
   // RPC mode: server-side paginated likes (15 rows per page)
@@ -1335,6 +1981,7 @@ async function ensureUserRows(state, { generation = null } = {}) {
       const diff = (b.poems + b.comments + b.likes) - (a.poems + a.comments + a.likes);
       return diff !== 0 ? diff : b.lastActiveMs - a.lastActiveMs;
     });
+    savePersistedSnapshot(state);
     return state.userRows;
   }
 
@@ -1353,6 +2000,7 @@ async function ensureUserRows(state, { generation = null } = {}) {
   };
   state.userRows = computeUserRowsFromSummary(tempState);
   await fetchUserEmails(state.userRows.map(u => u.id), { generation });
+  savePersistedSnapshot(state);
   return state.userRows;
 }
 
@@ -1420,10 +2068,17 @@ function userDisplay(userId) {
   const email = userEmailMap[userId];
   const escapedId = utils.escapeHTML(userId);
   const shortId = `${escapedId.substring(0, 8)}...`;
+  const isDeletedAuth = !email && missingAuthUserIds.has(userId);
+  const label = email || (isDeletedAuth ? 'Deleted user' : 'No email');
+  const tooltip = email
+    ? 'Show poems by this user'
+    : isDeletedAuth
+      ? 'Account no longer exists in Supabase Auth — click to show poems'
+      : 'No email on file — click to show poems';
 
   return `
-    <button type="button" class="admin-user-link" data-user-id="${escapedId}" title="Show poems by this user">
-      <span class="admin-user-email">${utils.escapeHTML(email || 'No email')}</span><br>
+    <button type="button" class="admin-user-link" data-user-id="${escapedId}" title="${tooltip}">
+      <span class="admin-user-email">${utils.escapeHTML(label)}</span><br>
       <span class="admin-user-id" title="${escapedId}">${shortId}</span>
     </button>`;
 }
@@ -2048,6 +2703,8 @@ function applyLocalDeletion(state, { type, id }) {
       }
     }
   }
+
+  savePersistedSnapshot(state);
 }
 
 // ─── Main Render ─────────────────────────────────────────────
@@ -2069,7 +2726,7 @@ export async function renderAdmin(dom, { forceRefresh = false } = {}) {
   }
 
   const generation = ++_loadGeneration;
-  const hasWarmCache = !forceRefresh && _dashboardCache && (Date.now() - _dashboardCache.fetchedAt) < CACHE_TTL_MS;
+  const hasWarmCache = !forceRefresh && _dashboardCache && _dashboardCache.userId === currentUser.id;
 
   if (!hasWarmCache) {
     dom.app.innerHTML = `
@@ -2101,6 +2758,10 @@ export async function renderAdmin(dom, { forceRefresh = false } = {}) {
     if (generation !== _loadGeneration || isCancelled()) return;
 
     const searchHidden = _activeTab === 'overview' || _activeTab === 'prompts';
+    const fullSyncLabel = state.lastFullSyncAt ? utils.formatDate(new Date(state.lastFullSyncAt).toISOString()) : 'just now';
+    const deltaSyncNote = state.lastDeltaAdded > 0
+      ? ` · +${state.lastDeltaAdded.toLocaleString()} new synced`
+      : '';
 
     // Render dashboard shell
     dom.app.innerHTML = `
@@ -2112,14 +2773,15 @@ export async function renderAdmin(dom, { forceRefresh = false } = {}) {
               Admin Dashboard
             </h1>
             <div class="admin-header-actions">
-              <button class="admin-refresh-btn" id="admin-refresh" title="Refresh data">
+              <button class="admin-refresh-btn" id="admin-refresh" title="Clear local cache and run a full fetch from Supabase">
                 <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-                Refresh
+                Full Refresh
               </button>
             </div>
           </div>
-          <span class="admin-subtitle">Manage content and monitor platform activity</span>
+          <span class="admin-subtitle">Manage content and monitor platform activity · Full sync ${utils.escapeHTML(fullSyncLabel)}${deltaSyncNote}</span>
           ${Object.keys(userEmailMap).length === 0 ? '<span class="admin-notice">Tip: Run the SQL functions in Supabase to show all registered users and user emails. See admin.js for setup SQL.</span>' : ''}
+          ${(state.warnings || []).map(w => `<span class="admin-notice">${utils.escapeHTML(w)}</span>`).join('')}
         </div>
 
         <div id="admin-stats-container">
@@ -2315,6 +2977,7 @@ function attachPromptHandlers(dom, state) {
         state.prompts = [created, ...state.prompts].sort((a, b) =>
           String(b.active_date || '').localeCompare(String(a.active_date || ''))
         );
+        savePersistedSnapshot(state);
         utils.showToast(dom, 'Prompt created!', 2500, 'success');
         updateDashboardSummaryUI(dom, state);
         renderTabContent(dom, 'prompts', state);
@@ -2341,6 +3004,7 @@ function attachPromptHandlers(dom, state) {
       try {
         await adminTogglePrompt(id, isActive);
         state.prompts = state.prompts.map(p => (String(p.id) === String(id) ? { ...p, is_active: !isActive } : p));
+        savePersistedSnapshot(state);
         utils.showToast(dom, isActive ? 'Prompt disabled' : 'Prompt enabled', 2500, 'success');
         renderTabContent(dom, 'prompts', state);
       } catch (err) {
@@ -2362,6 +3026,7 @@ function attachPromptHandlers(dom, state) {
       try {
         await adminDeletePrompt(id);
         state.prompts = state.prompts.filter(p => String(p.id) !== String(id));
+        savePersistedSnapshot(state);
         utils.showToast(dom, 'Prompt deleted', 2500, 'success');
         updateDashboardSummaryUI(dom, state);
         renderTabContent(dom, 'prompts', state);
