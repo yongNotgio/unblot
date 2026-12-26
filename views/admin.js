@@ -25,13 +25,13 @@ export function isAdmin() {
 
 const ITEMS_PER_PAGE = 15;
 const SUPABASE_PAGE_SIZE = 1000;   // Default PostgREST max_rows (auto-adapts if lower)
-const EMAIL_RPC_BATCH_SIZE = 200;  // Safe batch size for get_user_emails RPC
+const EMAIL_RPC_BATCH_SIZE = 50;   // Safe batch size for get_user_emails RPC (avoids low max_rows truncation)
 const MAX_OR_FILTER_IDS = 40;      // Keeps PostgREST GET URL well below URI length limits
 
 const PERSIST_DB_NAME = 'unblot_admin_cache';
 const PERSIST_STORE_NAME = 'snapshots';
-const PERSIST_SCHEMA_VERSION = 1;
-const PERSIST_LS_PREFIX = 'unblot_admin_snapshot_v1_';
+const PERSIST_SCHEMA_VERSION = 2;
+const PERSIST_LS_PREFIX = 'unblot_admin_snapshot_v2_';
 
 const MAX_CONCURRENT_REQUESTS = 2; // Prevents burst spikes against Supabase rate limits
 const BASE_REQUEST_GAP_MS = 80;    // Minimum gap between starting queued requests
@@ -48,11 +48,31 @@ const PROMPT_COLS = 'id,title,description,active_date,is_active';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+function normalizeUserId(id) {
+  return typeof id === 'string' ? id.trim().toLowerCase() : '';
+}
+
+function getUserEmail(id) {
+  const key = normalizeUserId(id);
+  if (!key) return undefined;
+  return userEmailMap[key] !== undefined ? userEmailMap[key] : userEmailMap[id];
+}
+
+function setUserEmail(id, email) {
+  const key = normalizeUserId(id);
+  if (!key) return;
+  const val = typeof email === 'string' ? email.trim() : '';
+  userEmailMap[key] = val;
+  if (id && id !== key) userEmailMap[id] = val;
+  missingAuthUserIds.delete(key);
+  if (id && id !== key) missingAuthUserIds.delete(id);
+}
+
 // ─── Persistent View & Cache State ───────────────────────────
 
 let poemMap = {};             // poem_id -> { id, title, user_id, views_count, ... }
-let userEmailMap = {};        // user_id -> email string
-let missingAuthUserIds = new Set(); // UUIDs confirmed absent from auth.users (reset on Refresh)
+let userEmailMap = {};        // normalized user_id -> email string
+let missingAuthUserIds = new Set(); // UUIDs not returned by get_user_emails (reset on Full Refresh)
 
 let _activeTab = 'overview';
 let _searchFilters = { poems: '', comments: '', likes: '', users: '' };
@@ -532,13 +552,15 @@ async function fetchAllRpcRows(fnName, params = {}, {
 async function fetchUserEmails(userIds, { generation = null, isCancelled = null, onRetry = null, onWarning = null } = {}) {
   const uniqueMissing = [
     ...new Set(
-      (userIds || []).filter(
-        id =>
-          typeof id === 'string' &&
-          UUID_REGEX.test(id) &&
-          userEmailMap[id] === undefined &&
-          !missingAuthUserIds.has(id)
-      )
+      (userIds || [])
+        .map(normalizeUserId)
+        .filter(
+          id =>
+            id &&
+            UUID_REGEX.test(id) &&
+            getUserEmail(id) === undefined &&
+            !missingAuthUserIds.has(id)
+        )
     ),
   ];
   if (!uniqueMissing.length || _rpcSupport.getUserEmails === false) return {};
@@ -549,8 +571,8 @@ async function fetchUserEmails(userIds, { generation = null, isCancelled = null,
   async function processChunk(chunk) {
     if (!chunk.length || _rpcSupport.getUserEmails === false) return;
     try {
-      const { data, error } = await executeQuery(
-        () => supabase.rpc('get_user_emails', { user_ids: chunk }),
+      const { data, error, count } = await executeQuery(
+        () => supabase.rpc('get_user_emails', { user_ids: chunk }, { count: 'exact' }),
         { generation, isCancelled, onRetry }
       );
       if (error) {
@@ -562,21 +584,30 @@ async function fetchUserEmails(userIds, { generation = null, isCancelled = null,
         throw error;
       }
       _rpcSupport.getUserEmails = true;
+      const rows = Array.isArray(data) ? data : (data ? [data] : []);
       const foundIds = new Set();
-      (data || []).forEach(row => {
-        if (row && row.id) {
-          foundIds.add(row.id);
-          map[row.id] = row.email || '';
-          userEmailMap[row.id] = row.email || '';
-          missingAuthUserIds.delete(row.id);
-        }
+      rows.forEach(row => {
+        if (!row) return;
+        const uid = normalizeUserId(row.id || row.user_id);
+        if (!uid) return;
+        const email = row.email ?? row.user_email ?? '';
+        foundIds.add(uid);
+        map[uid] = email;
+        setUserEmail(uid, email);
       });
-      // Mark UUIDs not returned by a successful auth.users lookup as absent so
-      // pagination doesn't repeatedly re-query deleted accounts (cleared on Refresh)
-      for (const id of chunk) {
-        if (!foundIds.has(id)) {
-          missingAuthUserIds.add(id);
-        }
+
+      const unreturned = chunk.filter(id => !foundIds.has(id));
+      // If PostgREST truncated the RPC response (max_rows < chunk size), split and fetch the rest
+      if (unreturned.length > 0 && typeof count === 'number' && rows.length < count && chunk.length > 1) {
+        const mid = Math.ceil(unreturned.length / 2);
+        await processChunk(unreturned.slice(0, mid));
+        await processChunk(unreturned.slice(mid));
+        return;
+      }
+
+      // Mark UUIDs not returned by a complete auth.users lookup so pagination doesn't re-query them
+      for (const id of unreturned) {
+        missingAuthUserIds.add(id);
       }
     } catch (e) {
       if (isAbortedError(e)) throw e;
@@ -598,7 +629,7 @@ async function fetchUserEmails(userIds, { generation = null, isCancelled = null,
   }
 
   if (failedCount > 0 && onWarning) {
-    onWarning(`Could not load emails for ${failedCount} user${failedCount === 1 ? '' : 's'} — click Refresh to retry.`);
+    onWarning(`Could not load emails for ${failedCount} user${failedCount === 1 ? '' : 's'} — click Full Refresh to retry.`);
   }
 
   return map;
@@ -619,7 +650,7 @@ async function fetchRegisteredUsers({ generation = null, isCancelled = null, onP
       onRetry,
       onIncomplete: ({ loaded, expected }) => {
         if (onWarning) {
-          onWarning(`Loaded ${loaded.toLocaleString()} of ${expected.toLocaleString()} registered users — click Refresh to retry.`);
+          onWarning(`Loaded ${loaded.toLocaleString()} of ${expected.toLocaleString()} registered users — click Full Refresh to retry.`);
         }
       },
     });
@@ -629,12 +660,19 @@ async function fetchRegisteredUsers({ generation = null, isCancelled = null, onP
       return [];
     }
     _rpcSupport.getAllUsers = true;
-    return rows.filter(u => u && u.id);
+    return rows
+      .map(u => {
+        if (!u) return null;
+        const id = normalizeUserId(u.id || u.user_id);
+        if (!id) return null;
+        return { ...u, id, email: u.email ?? u.user_email ?? '' };
+      })
+      .filter(Boolean);
   } catch (e) {
     if (isAbortedError(e)) throw e;
     console.warn('[Admin] get_all_users RPC failed:', e.message || e);
     if (onWarning) {
-      onWarning('Could not load all registered users — some emails may be missing. Click Refresh to retry.');
+      onWarning('Could not load all registered users — some emails may be missing. Click Full Refresh to retry.');
     }
     return [];
   }
@@ -992,14 +1030,28 @@ async function fetchIncrementalRegisteredUsers(existingUsers, { generation, isCa
       }
     }
 
-    const byId = new Map(currentList.filter(u => u && u.id).map(u => [u.id, u]));
+    const byId = new Map(currentList.filter(u => u && u.id).map(u => [normalizeUserId(u.id), u]));
     let addedCount = 0;
-    for (const u of fetched) {
-      if (!u || !u.id) continue;
-      if (!byId.has(u.id)) addedCount++;
-      byId.set(u.id, u);
-      userEmailMap[u.id] = u.email || '';
-      missingAuthUserIds.delete(u.id);
+    for (const raw of fetched) {
+      if (!raw) continue;
+      const id = normalizeUserId(raw.id || raw.user_id);
+      if (!id) continue;
+      const email = raw.email ?? raw.user_email ?? '';
+      if (!byId.has(id)) addedCount++;
+      byId.set(id, { ...raw, id, email });
+      setUserEmail(id, email);
+    }
+
+    // If get_all_users() isn't sorted newest-first, range(0, diff - 1) may overlap existing rows;
+    // fall back to full fetch so no new users are missed.
+    if (addedCount < diff) {
+      const allUsers = await fetchRegisteredUsers({ generation, isCancelled, onRetry });
+      if (allUsers.length) {
+        for (const u of allUsers) {
+          if (u.id) setUserEmail(u.id, u.email || '');
+        }
+        return { users: allUsers, addedCount: Math.max(0, allUsers.length - currentList.length) };
+      }
     }
 
     return { users: [...byId.values()], addedCount };
@@ -1200,9 +1252,9 @@ async function syncIncrementalDashboard(state, { generation, isCancelled, setSta
     for (const p of newPoems) if (p.user_id) candidateUserIds.push(p.user_id);
     for (const c of newComments) if (c.user_id) candidateUserIds.push(c.user_id);
     for (const l of newLikes) if (l.user_id) candidateUserIds.push(l.user_id);
-    for (const p of state.summaryPoems) if (p.user_id && userEmailMap[p.user_id] === undefined) candidateUserIds.push(p.user_id);
-    for (const c of state.summaryComments) if (c.user_id && userEmailMap[c.user_id] === undefined) candidateUserIds.push(c.user_id);
-    for (const l of state.summaryLikes) if (l.user_id && userEmailMap[l.user_id] === undefined) candidateUserIds.push(l.user_id);
+    for (const p of state.summaryPoems) if (p.user_id && getUserEmail(p.user_id) === undefined) candidateUserIds.push(p.user_id);
+    for (const c of state.summaryComments) if (c.user_id && getUserEmail(c.user_id) === undefined) candidateUserIds.push(c.user_id);
+    for (const l of state.summaryLikes) if (l.user_id && getUserEmail(l.user_id) === undefined) candidateUserIds.push(l.user_id);
 
     if (candidateUserIds.length && _rpcSupport.getUserEmails !== false) {
       await fetchUserEmails(candidateUserIds, { generation, isCancelled, onRetry, onWarning: addWarning });
@@ -1319,7 +1371,7 @@ async function loadDashboardState({ forceRefresh = false, generation, isCancelle
 
     userEmailMap = {};
     for (const u of registeredUsers) {
-      if (u.id) userEmailMap[u.id] = u.email || '';
+      if (u.id) setUserEmail(u.id, u.email || '');
     }
     const recentUserIds = [
       ...recent.recentPoems.map(p => p.user_id),
@@ -1463,7 +1515,7 @@ async function loadDashboardState({ forceRefresh = false, generation, isCancelle
   userEmailMap = {};
   if (registeredUsers.length) {
     for (const u of registeredUsers) {
-      if (u.id) userEmailMap[u.id] = u.email || '';
+      if (u.id) setUserEmail(u.id, u.email || '');
     }
   }
 
@@ -1472,8 +1524,8 @@ async function loadDashboardState({ forceRefresh = false, generation, isCancelle
   for (const c of summaryComments) if (c.user_id) activeUserIds.add(c.user_id);
   for (const l of summaryLikes) if (l.user_id) activeUserIds.add(l.user_id);
 
-  // Fetch emails in batches of 200 if get_all_users wasn't available (or for any unmapped IDs)
-  const missingEmailIds = [...activeUserIds].filter(id => userEmailMap[id] === undefined);
+  // Fetch emails in batches if get_all_users wasn't available (or for any unmapped IDs)
+  const missingEmailIds = [...activeUserIds].filter(id => getUserEmail(id) === undefined);
   if (missingEmailIds.length && _rpcSupport.getUserEmails !== false) {
     setStatus(`Loading user emails (${missingEmailIds.length.toLocaleString()})…`);
     await fetchUserEmails(missingEmailIds, { generation, isCancelled, onRetry, onWarning: addWarning });
@@ -2065,20 +2117,13 @@ function userDisplay(userId) {
     return '<span class="admin-user-id">Unknown user</span>';
   }
 
-  const email = userEmailMap[userId];
+  const email = getUserEmail(userId);
   const escapedId = utils.escapeHTML(userId);
   const shortId = `${escapedId.substring(0, 8)}...`;
-  const isDeletedAuth = !email && missingAuthUserIds.has(userId);
-  const label = email || (isDeletedAuth ? 'Deleted user' : 'No email');
-  const tooltip = email
-    ? 'Show poems by this user'
-    : isDeletedAuth
-      ? 'Account no longer exists in Supabase Auth — click to show poems'
-      : 'No email on file — click to show poems';
 
   return `
-    <button type="button" class="admin-user-link" data-user-id="${escapedId}" title="${tooltip}">
-      <span class="admin-user-email">${utils.escapeHTML(label)}</span><br>
+    <button type="button" class="admin-user-link" data-user-id="${escapedId}" title="Show poems by this user">
+      <span class="admin-user-email">${utils.escapeHTML(email || 'No email')}</span><br>
       <span class="admin-user-id" title="${escapedId}">${shortId}</span>
     </button>`;
 }
@@ -3169,7 +3214,7 @@ function attachActionHandlers(dom, state, root = dom.app) {
  * SECURITY DEFINER
  * SET search_path = ''
  * AS $$
- *   SELECT au.id, au.email::text
+ *   SELECT au.id, coalesce(nullif(au.email, ''), au.raw_user_meta_data->>'email')::text AS email
  *   FROM auth.users au
  *   WHERE au.id = ANY(user_ids);
  * $$;
@@ -3185,7 +3230,7 @@ function attachActionHandlers(dom, state, root = dom.app) {
  * SECURITY DEFINER
  * SET search_path = ''
  * AS $$
- *   SELECT au.id, au.email::text
+ *   SELECT au.id, coalesce(nullif(au.email, ''), au.raw_user_meta_data->>'email')::text AS email
  *   FROM auth.users au
  *   ORDER BY au.created_at DESC, au.id DESC;
  * $$;
